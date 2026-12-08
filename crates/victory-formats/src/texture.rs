@@ -117,6 +117,9 @@ impl Pipes {
 #[rustfmt::skip]
 mod patterns;
 
+#[path = "texture_fast.rs"]
+mod fast;
+
 #[cfg(test)]
 mod generate;
 
@@ -340,8 +343,41 @@ impl Layout {
         }
         if block_log2 == 0 {
             Ok(Layout::linear(d, pipes))
+        } else if crate::dstorage_fast::detile_enabled() {
+            Ok(fast::tiled_fast(d, block_log2, pipes, pipe_bank_xor))
         } else {
             Ok(Layout::tiled(d, block_log2, pipes, pipe_bank_xor))
+        }
+    }
+
+    /// Opt-in fast layout constructor (`VICTORY_DSTORAGE_FAST=1`).
+    pub fn for_gpu_fast(desc: &Desc, pipes: Pipes, pipe_bank_xor: u32) -> Result<Layout, Error> {
+        let d = *desc;
+        let block_log2 = d.swizzle.block_log2().ok_or(Error::Invalid)?;
+        let valid = (1..=MAX_EXTENT).contains(&d.width)
+            && (1..=MAX_EXTENT).contains(&d.height)
+            && (1..=MAX_EXTENT).contains(&d.depth)
+            && (1..=MAX_MIPS).contains(&d.mips)
+            && d.element_bytes.is_power_of_two()
+            && d.element_bytes <= 16
+            && matches!(d.block, 1 | 4)
+            && d.samples.is_power_of_two()
+            && d.samples <= 8
+            && (d.samples == 1
+                || (d.block == 1
+                    && d.dimension == Dimension::Tex2d
+                    && d.mips == 1
+                    && d.swizzle != Swizzle::LINEAR))
+            && (d.dimension != Dimension::Tex1d || d.height == 1)
+            && (d.dimension != Dimension::Tex3d
+                || matches!(d.swizzle.0, 0 | 5 | 9 | 17 | 21 | 24..=27));
+        if !valid {
+            return Err(Error::Invalid);
+        }
+        if block_log2 == 0 {
+            Ok(Layout::linear(d, pipes))
+        } else {
+            Ok(fast::tiled_fast(d, block_log2, pipes, pipe_bank_xor))
         }
     }
 
@@ -608,6 +644,9 @@ impl Layout {
     /// Byte offset of element (`x`, `y`) of mip `mip` in array slice or
     /// depth slice `z`. Coordinates must lie inside the mip.
     pub fn offset(&self, mip: u32, x: u32, y: u32, z: u32) -> Result<u64, Error> {
+        if crate::dstorage_fast::detile_enabled() {
+            return fast::offset_fast(self, mip, x, y, z);
+        }
         let m = self.mips.get(mip as usize).ok_or(Error::Invalid)?;
         let depth = if self.desc.dimension == Dimension::Tex3d {
             m.depth
@@ -707,7 +746,28 @@ impl Layout {
         row_pitch: usize,
         depth_pitch: usize,
     ) -> Result<(), Error> {
+        if crate::dstorage_fast::detile_enabled() {
+            return fast::walk_fast::<true>(self, tiled, linear, mip, slice, row_pitch, depth_pitch);
+        }
         self.walk::<true>(tiled, linear, mip, slice, row_pitch, depth_pitch)
+    }
+
+    /// Opt-in fast bit-exact detiler (`VICTORY_DSTORAGE_FAST=1`).
+    pub fn detile_fast(
+        &self,
+        tiled: &[u8],
+        mip: u32,
+        slice: u32,
+        linear: &mut [u8],
+        row_pitch: usize,
+        depth_pitch: usize,
+    ) -> Result<(), Error> {
+        fast::walk_fast::<true>(self, tiled, linear, mip, slice, row_pitch, depth_pitch)
+    }
+
+    /// Opt-in fast bit-exact offset lookup (`VICTORY_DSTORAGE_FAST=1`).
+    pub fn offset_fast(&self, mip: u32, x: u32, y: u32, z: u32) -> Result<u64, Error> {
+        fast::offset_fast(self, mip, x, y, z)
     }
 
     /// The reverse of [`Layout::detile`]: linear rows into tiled memory.
@@ -720,7 +780,23 @@ impl Layout {
         row_pitch: usize,
         depth_pitch: usize,
     ) -> Result<(), Error> {
+        if crate::dstorage_fast::detile_enabled() {
+            return fast::walk_fast::<false>(self, linear, tiled, mip, slice, row_pitch, depth_pitch);
+        }
         self.walk::<false>(linear, tiled, mip, slice, row_pitch, depth_pitch)
+    }
+
+    /// Opt-in fast bit-exact tiler (`VICTORY_DSTORAGE_FAST=1`).
+    pub fn tile_fast(
+        &self,
+        tiled: &mut [u8],
+        mip: u32,
+        slice: u32,
+        linear: &[u8],
+        row_pitch: usize,
+        depth_pitch: usize,
+    ) -> Result<(), Error> {
+        fast::walk_fast::<false>(self, linear, tiled, mip, slice, row_pitch, depth_pitch)
     }
 
     /// Copies contiguous runs in one direction between the two layouts.
@@ -2136,4 +2212,146 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn dstorage_fast_texture_layout_offset_detile_tile_bit_exact() {
+        let swizzles = [
+            Swizzle::LINEAR,
+            Swizzle::SW_256B_S,
+            Swizzle::SW_4KB_S,
+            Swizzle::SW_4KB_D,
+            Swizzle::SW_64KB_S,
+            Swizzle::SW_64KB_D,
+            Swizzle::SW_64KB_Z_X,
+            Swizzle::SW_64KB_S_X,
+            Swizzle::SW_64KB_D_X,
+            Swizzle::SW_64KB_R_X,
+        ];
+        let configs = [
+            (Dimension::Tex2d, 512u32, 512u32, 1u32, 10u32, 8u32, 4u32),
+            (Dimension::Tex2d, 512, 512, 1, 10, 16, 4),
+            (Dimension::Tex2d, 300, 180, 2, 6, 8, 4),
+            (Dimension::Tex2d, 300, 180, 2, 6, 16, 4),
+            (Dimension::Tex2d, 64, 64, 3, 7, 4, 1),
+            (Dimension::Tex2d, 128, 96, 1, 5, 1, 1),
+            (Dimension::Tex3d, 64, 64, 16, 4, 4, 1),
+        ];
+
+        for &pipes in &[Pipes::SERIES_X, Pipes::SERIES_S] {
+            for &pbx in &[0u32, 1, 7, 31] {
+                for &swizzle in &swizzles {
+                    for &(dimension, width, height, depth, mips, element_bytes, block) in &configs {
+                        let desc = Desc {
+                            dimension,
+                            width,
+                            height,
+                            depth,
+                            mips,
+                            element_bytes,
+                            block,
+                            samples: 1,
+                            swizzle,
+                        };
+                        let want = Layout::for_gpu(&desc, pipes, pbx);
+                        let got = Layout::for_gpu_fast(&desc, pipes, pbx);
+                        assert_eq!(got, want, "Layout::for_gpu_fast mismatch: {desc:?} {pipes:?} pbx={pbx}");
+                        let Ok(layout) = want else { continue };
+                        if !layout.addressable() {
+                            continue;
+                        }
+                        for mip in 0..layout.mips.len() as u32 {
+                            let m = &layout.mips[mip as usize];
+                            let z_max = if dimension == Dimension::Tex3d { m.depth } else { layout.slices };
+                            for &z in &[0, z_max - 1] {
+                                for &y in &[0, m.height / 2, m.height - 1] {
+                                    for &x in &[0, m.width / 2, m.width - 1] {
+                                        assert_eq!(
+                                            layout.offset_fast(mip, x, y, z),
+                                            layout.offset(mip, x, y, z),
+                                            "offset mismatch {desc:?} mip={mip} ({x},{y},{z})"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        if layout.size > 4 << 20 {
+                            continue;
+                        }
+                        let tiled_src: Vec<u8> = (0..layout.size as usize)
+                            .map(|i| (i.wrapping_mul(29).wrapping_add(i >> 8).wrapping_add(pbx as usize)) as u8)
+                            .collect();
+                        let test_mips: Vec<u32> = [0, layout.mips.len() as u32 / 2, layout.mips.len() as u32 - 1]
+                            .into_iter()
+                            .collect();
+                        for mip in test_mips {
+                            let m = &layout.mips[mip as usize];
+                            let row_pitch = (m.width as usize * element_bytes as usize).next_multiple_of(256);
+                            let depth_pitch = row_pitch * m.height as usize;
+                            let lin_len = depth_pitch * m.depth as usize;
+                            let slice_count = if dimension == Dimension::Tex3d { 1 } else { layout.slices };
+                            for slice in 0..slice_count {
+                                let mut lin_want = vec![0xAAu8; lin_len];
+                                let mut lin_got = vec![0xAAu8; lin_len];
+                                layout.detile(&tiled_src, mip, slice, &mut lin_want, row_pitch, depth_pitch).unwrap();
+                                layout.detile_fast(&tiled_src, mip, slice, &mut lin_got, row_pitch, depth_pitch).unwrap();
+                                assert_eq!(
+                                    lin_got, lin_want,
+                                    "detile_fast mismatch: {desc:?} {pipes:?} pbx={pbx} mip={mip} slice={slice}"
+                                );
+
+                                let mut tiled_want = vec![0x55u8; layout.size as usize];
+                                let mut tiled_got = vec![0x55u8; layout.size as usize];
+                                layout.tile(&mut tiled_want, mip, slice, &lin_want, row_pitch, depth_pitch).unwrap();
+                                layout.tile_fast(&mut tiled_got, mip, slice, &lin_want, row_pitch, depth_pitch).unwrap();
+                                assert_eq!(
+                                    tiled_got, tiled_want,
+                                    "tile_fast mismatch: {desc:?} {pipes:?} pbx={pbx} mip={mip} slice={slice}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dstorage_fast_texture_walk_plan_cache_bounded() {
+        for k in 0..48u32 {
+            let w = 2048 + k * 64;
+            let h = 512 + (k % 8) * 64;
+            let desc = Desc {
+                dimension: Dimension::Tex2d,
+                width: w,
+                height: h,
+                depth: 1,
+                mips: 1,
+                element_bytes: 16,
+                block: 4,
+                samples: 1,
+                swizzle: Swizzle::SW_64KB_D,
+            };
+            let layout = Layout::for_gpu_fast(&desc, Pipes::SERIES_X, 0).unwrap();
+            let m = &layout.mips[0];
+            let row_pitch = (m.width as usize * 16).next_multiple_of(256);
+            let lin_len = row_pitch * m.height as usize;
+            let tiled = vec![0u8; layout.size as usize];
+            let mut linear = vec![0u8; lin_len];
+            layout
+                .detile_fast(&tiled, 0, 0, &mut linear, row_pitch, lin_len)
+                .unwrap();
+            let cached = fast::walk_plan_cache_bytes();
+            assert!(
+                cached <= fast::WALK_PLAN_CACHE_MAX_BYTES,
+                "WalkPlan cache exceeded cap ({cached} > {}) at k={k}",
+                fast::WALK_PLAN_CACHE_MAX_BYTES
+            );
+        }
+    }
+}
+
+/// Current total bytes held across all threads in the walk-plan LRU cache
+/// (strictly capped at 16 MiB globally).
+pub fn walk_plan_cache_global_bytes() -> usize {
+    fast::walk_plan_cache_global_bytes()
 }

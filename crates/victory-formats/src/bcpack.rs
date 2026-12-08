@@ -109,6 +109,8 @@ pub struct Tables {
     rank4: [u8; 64],
     rank5: [u8; 64],
     ctrl7: [u16; 512],
+    bc7_pack_fast: Box<[fast::Bc7Pack; 512]>,
+    bc6_pack_fast: [fast::Bc6Pack; 15],
     bc1: Vec<Plain>,
     bc3: Vec<Plain>,
     bc4: Vec<Plain>,
@@ -277,6 +279,14 @@ impl Tables {
             rank4,
             rank5,
             ctrl7,
+            bc7_pack_fast: Box::new(std::array::from_fn(|i| fast::Bc7Pack::new(ctrl7[i]))),
+            bc6_pack_fast: std::array::from_fn(|m| {
+                if (1..=14).contains(&m) {
+                    fast::Bc6Pack::new(m)
+                } else {
+                    fast::Bc6Pack::new(1)
+                }
+            }),
             bc1,
             bc3,
             bc4,
@@ -287,11 +297,35 @@ impl Tables {
     }
 }
 
+#[path = "bcpack_fast.rs"]
+mod fast;
+
 /// Unpacks `src` (BC number `bc`, 1 and 3-7) into `dst`, whose length gives
 /// the block count. The stream carries no size: bytes after the last one the
 /// lanes need are ignored, a stream that runs out is an error.
 pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
+    if crate::dstorage_fast::bcpack_enabled() {
+        return decode_fast(bc, src, dst, tables);
+    }
     decode_with(bc, src, dst, tables, accelerated())
+}
+
+/// Opt-in fast bit-exact BCPack decoder (`VICTORY_DSTORAGE_FAST=1`).
+pub fn decode_fast(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
+    fast::decode_fast_impl(bc, src, dst, tables)
+}
+
+/// Maximum retained thread-local scratch capacity for [`decode_fast`] (2 MiB).
+pub const MAX_RETAINED_FAST_SCRATCH_BYTES: usize = fast::MAX_RETAINED_SCRATCH_BYTES;
+
+/// Current retained thread-local scratch capacity for [`decode_fast`] on this thread.
+pub fn retained_fast_scratch_capacity() -> usize {
+    fast::retained_scratch_capacity()
+}
+
+#[cfg(test)]
+fn decode_scalar(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
+    decode_with(bc, src, dst, tables, false)
 }
 
 /// [`decode`] with its paths chosen: AVX2 where `fast`, else the scalar
@@ -3884,5 +3918,168 @@ mod tests {
         assert!(!scalar_forced_from(Some(OsStr::new(""))));
         assert!(!scalar_forced_from(Some(OsStr::new("0"))));
         assert!(scalar_forced_from(Some(OsStr::new("1"))));
+    }
+
+    const FAST_LAYOUTS: [(&[u8], usize); 6] = [
+        (&[7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7], 1),
+        (&[3, 3, 7, 5, 5, 5, 5, 4, 5, 4, 7, 7], 2),
+        (&[7, 7, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 1),
+        (&[3, 3, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 2),
+        (&[3, 3, 7, 7, 7, 4, 4, 4, 5, 5, 5, 7, 7, 7, 7, 4], 2),
+        (&[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
+    ];
+
+    /// Fast-path parity test: `decode_fast` matches scalar `decode_scalar`
+    /// bit-for-bit across BC1, BC3, BC4, BC5, BC6H, and BC7, including
+    /// built-in tables (with 32-index BC7 dictionary), dictionary-boundary
+    /// block counts, truncated streams, and garbage.
+    #[test]
+    fn dstorage_fast_bcpack_decode_bit_exact_parity() {
+        let synth = Tables::parse(&tables()).unwrap();
+        let builtin = Tables::builtin().unwrap();
+        let cases: [(u8, usize); 6] = [(1, 8), (3, 16), (4, 8), (5, 16), (6, 16), (7, 16)];
+        let check = |t: &Tables, bc: u8, src: &[u8], blocks: usize, tag: &str| {
+            let block = if matches!(bc, 1 | 4) { 8 } else { 16 };
+            let mut want = vec![0x5Au8; blocks * block];
+            let mut got = vec![0x5Au8; blocks * block];
+            let r_want = decode_scalar(bc, src, &mut want, t);
+            let r_got = decode_fast(bc, src, &mut got, t);
+            assert_eq!(r_got.is_err(), r_want.is_err(), "{tag} BC{bc} blocks={blocks}");
+            if r_want.is_ok() {
+                assert_eq!(got, want, "{tag} BC{bc} blocks={blocks}: byte diff!");
+            }
+        };
+        for (&(widths, per), &(bc, _)) in FAST_LAYOUTS.iter().zip(&cases) {
+            for blocks in [1, 2, 17, 255, 256, 513, 1024] {
+                let mut records = random_records(widths, per, blocks, bc == 7);
+                if bc == 6 {
+                    for r in &mut records {
+                        r[30] %= 14;
+                    }
+                }
+                let src = stream(&synth, widths, per, &records);
+                check(&synth, bc, &src, blocks, "synth-whole");
+                check(&synth, bc, &src[..src.len() / 2], blocks, "synth-cut");
+                if bc != 7 {
+                    let src_b = stream(&builtin, widths, per, &records);
+                    check(&builtin, bc, &src_b, blocks, "builtin-whole");
+                }
+            }
+        }
+        let valid_codes: Vec<usize> = builtin
+            .ctrl7
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &c)| (c != 0).then_some(i))
+            .collect();
+        let (widths, per) = FAST_LAYOUTS[5];
+        let mut records = random_records(widths, per, 600, false);
+        for (i, r) in records.iter_mut().enumerate() {
+            let code = valid_codes[i % valid_codes.len()];
+            r[30] = (code & 31) as u8;
+            r[31] = ((code >> 5) & 15) as u8;
+        }
+        let src = stream(&builtin, widths, per, &records);
+        check(&builtin, 7, &src, records.len(), "builtin-bc7-all-ctrl");
+
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        for round in 0..80 {
+            let src: Vec<u8> = (0..(round * 19) % 512)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    seed as u8
+                })
+                .collect();
+            for bc in [1u8, 3, 4, 5, 6, 7] {
+                check(&synth, bc, &src, 1 + round % 32, "garbage");
+            }
+        }
+    }
+
+    #[test]
+    fn dstorage_fast_bcpack_oversized_decode_reclaims_scratch() {
+        let t = Tables::parse(&tables()).unwrap();
+        let (widths, per) = FAST_LAYOUTS[5];
+
+        let mut huge_dst = vec![0u8; 32 << 20];
+        let dummy_src = [0u8; 64];
+        let _ = decode_fast(7, &dummy_src, &mut huge_dst, &t);
+        drop(huge_dst);
+        let cap_after_huge = retained_fast_scratch_capacity();
+        assert!(
+            cap_after_huge <= MAX_RETAINED_FAST_SCRATCH_BYTES,
+            "retained scratch {cap_after_huge} exceeded cap {} after 32 MiB dummy decode",
+            MAX_RETAINED_FAST_SCRATCH_BYTES
+        );
+
+        let over_blocks = 70_000usize;
+        let over_records = random_records(widths, per, over_blocks, true);
+        let over_src = {
+            let stride = widths.len() * per;
+            let mut queues: Vec<std::collections::VecDeque<u8>> = (0..widths.len())
+                .map(|j| {
+                    let syms: Vec<u8> = over_records
+                        .iter()
+                        .flat_map(|r| r[j * per..j * per + per].to_vec())
+                        .collect();
+                    let mut bytes = Vec::new();
+                    let chunks: Vec<&[u8]> = syms.chunks(32_768).collect();
+                    for (ci, chunk) in chunks.iter().enumerate() {
+                        let mut frag = fragment(widths[j], chunk);
+                        if ci + 1 < chunks.len() {
+                            frag[0] |= 0x10;
+                        }
+                        bytes.extend(frag);
+                    }
+                    bytes.extend([0, 1, 0, 0]);
+                    bytes.into()
+                })
+                .collect();
+            let mut out = Vec::new();
+            let mut check = vec![0; over_records.len() * stride];
+            let fetch = |j: usize| {
+                let b = queues[j].pop_front().expect("lane ran out of fragments");
+                out.push(b);
+                Some(b)
+            };
+            lanes_scalar(&t, widths, per, over_records.len(), fetch, &mut check).unwrap();
+            out
+        };
+        let mut over_want = vec![0u8; over_blocks * 16];
+        let mut over_got = vec![0u8; over_blocks * 16];
+        decode_scalar(7, &over_src, &mut over_want, &t).unwrap();
+        decode_fast(7, &over_src, &mut over_got, &t).unwrap();
+        assert_eq!(over_got, over_want, "oversized BC7 decode mismatch");
+        assert!(
+            retained_fast_scratch_capacity() <= MAX_RETAINED_FAST_SCRATCH_BYTES,
+            "oversized valid decode retained {} bytes",
+            retained_fast_scratch_capacity()
+        );
+
+        let normal_blocks = (256 << 10) / 16;
+        let normal_records = random_records(widths, per, normal_blocks, true);
+        let normal_src = stream(&t, widths, per, &normal_records);
+        let mut norm_want = vec![0u8; 256 << 10];
+        let mut norm_got = vec![0u8; 256 << 10];
+        decode_scalar(7, &normal_src, &mut norm_want, &t).unwrap();
+        decode_fast(7, &normal_src, &mut norm_got, &t).unwrap();
+        assert_eq!(norm_got, norm_want, "normal 256 KiB BC7 decode mismatch");
+
+        let cap_after_normal = retained_fast_scratch_capacity();
+        assert!(
+            cap_after_normal > 0 && cap_after_normal <= MAX_RETAINED_FAST_SCRATCH_BYTES,
+            "expected warm bounded scratch after 256 KiB decode, got {cap_after_normal}"
+        );
+
+        let mut huge_dst2 = vec![0u8; 32 << 20];
+        let _ = decode_fast(7, &dummy_src, &mut huge_dst2, &t);
+        drop(huge_dst2);
+        let cap_final = retained_fast_scratch_capacity();
+        assert!(
+            cap_final > 0 && cap_final <= MAX_RETAINED_FAST_SCRATCH_BYTES,
+            "expected retained scratch bounded after second 32 MiB dummy decode, got {cap_final}"
+        );
     }
 }

@@ -30,6 +30,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use victory_formats::bcpack::{self, Tables};
+use victory_formats::dstorage_fast;
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
 use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing, put};
@@ -468,6 +469,8 @@ struct Lanes {
     /// Bytes of staging held by running requests, and the limit.
     staged: u64,
     staging: u64,
+    /// Decoded destination bytes concurrently in flight across workers (cap: 64 MiB).
+    decoded_in_flight: u64,
     /// A start waited for staging space since the last finish.
     starved: bool,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
@@ -516,6 +519,7 @@ struct Job {
     request: Request,
     note: Note,
     staging: u64,
+    decoded_bytes: u64,
     /// Keeps queued destination pages marked until `execute()` completes.
     queued: Option<victory_gpu::Queued>,
 }
@@ -537,6 +541,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     next_seq: 0,
                     staged: 0,
                     staging: STAGING,
+                    decoded_in_flight: 0,
                     starved: false,
                     clock: [0; 3],
                     now: 0,
@@ -583,6 +588,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                 "fair between queues"
             },
             wake = if wake_one() { "one per read" } else { "all" },
+            dstorage_fast = %dstorage_fast::flags(),
             "dstorage: workers (VICTORY_DSTORAGE_ORDER, VICTORY_DSTORAGE_WAKE)"
         );
     });
@@ -806,6 +812,8 @@ fn cost(request: &Request) -> u64 {
 
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
+    let flags = dstorage_fast::flags();
+    let mut scratch = flags.any().then(|| WorkerScratch::new(flags));
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
@@ -821,7 +829,10 @@ fn work(scheduler: &'static Scheduler) {
         let started = std::time::Instant::now();
         let traced = Traced::start(&job);
         let reading = victory_gpu::timeline::span("streaming: a request");
-        let result = execute_with_queued(&job.request, &mut job.queued);
+        let result = match scratch.as_mut() {
+            Some(s) => execute_fast(&job.request, &mut job.queued, s),
+            None => execute_with_queued(&job.request, &mut job.queued),
+        };
         let _ = job.queued.take();
         reading.end();
         walls_request(&job.request, &result, started);
@@ -897,18 +908,32 @@ impl Lanes {
             })
             .min()?;
         let lane = self.lanes.get_mut(&id)?;
-        let staging = {
+        let (staging, decoded_bytes) = {
             let (_, read) = lane.reads.front()?;
-            staging_bytes(&read.request)
+            (staging_bytes(&read.request), u64::from(read.request.destination_size))
         };
         if self.staged > 0 && self.staged + staging > self.staging {
             self.starved = true;
             self.refused += 1;
             return None;
         }
+        if dstorage_fast::enabled()
+            && self.decoded_in_flight > 0
+            && self.decoded_in_flight.saturating_add(decoded_bytes) > DECODED_IN_FLIGHT_CAP
+        {
+            self.starved = true;
+            DECODED_CAP_WAITS.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
         let (seq, Read { request, note, queued }) = lane.reads.pop_front()?;
         lane.running.insert(seq);
         self.staged += staging;
+        self.decoded_in_flight = self.decoded_in_flight.saturating_add(decoded_bytes);
+        if dstorage_fast::enabled() {
+            let cur = DECODED_IN_FLIGHT_BYTES.fetch_add(decoded_bytes, Ordering::Relaxed)
+                + decoded_bytes;
+            DECODED_IN_FLIGHT_PEAK.fetch_max(cur, Ordering::Relaxed);
+        }
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
         self.now = self.clock[class];
         self.clock[class] += size * COST[class];
@@ -920,12 +945,17 @@ impl Lanes {
             request,
             note,
             staging,
+            decoded_bytes,
             queued,
         })
     }
 
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
         self.staged -= job.staging;
+        self.decoded_in_flight = self.decoded_in_flight.saturating_sub(job.decoded_bytes);
+        if dstorage_fast::enabled() {
+            DECODED_IN_FLIGHT_BYTES.fetch_sub(job.decoded_bytes, Ordering::Relaxed);
+        }
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
             lane.running.remove(&job.seq);
             if let Err(hr) = result {
@@ -1514,6 +1544,775 @@ fn request_failure_hint(request: &Request, hr: HRESULT, why: &str) -> &'static s
         "Invalid compressed data; verify the source file against a known-good copy."
     } else {
         ""
+    }
+}
+
+/// OS-backed fixed scratch slab (`VICTORY_DSTORAGE_FAST`, default OFF).
+///
+/// Allocates directly via Win32 `VirtualAlloc2` (above `victory_gpu::um::SPACE.1`,
+/// falling back to `VirtualAlloc`) and releases via `VirtualFree(MEM_RELEASE)`,
+/// completely bypassing `MiMalloc` / `PortHeap`'s arena.
+///
+/// - Per-worker fixed slab: 3 slots (`source`, `packed`, `dest`) × 4 MiB = 12 MiB/worker.
+/// - Global hard cap across all workers: 48 MiB (`SLAB_POOL_MAX_BYTES`).
+/// - Any single request buffer `> 4 MiB` allocates a direct OS `VirtualAlloc` buffer
+///   that calls `VirtualFree(MEM_RELEASE)` immediately when the request returns.
+/// - Reuses the workspace's built-in `libdeflater` (`inflate_whole`) for zlib inflation
+///   and preserves all `title_memory_coming` / `queued` / `hold_window` sync guards.
+const SLAB_SLOT_BYTES: usize = 4 << 20;
+const SLAB_POOL_MAX_BYTES: usize = 48 << 20;
+const DECODED_IN_FLIGHT_CAP: u64 = 64 << 20;
+const WORKER_PAGES_CAP: usize = 512;
+const DIAG_PERIOD_MS: u64 = 10_000;
+
+static SLAB_POOL_COMMITTED_BYTES: AtomicUsize = AtomicUsize::new(0);
+static OVERFLOW_LIVE_BYTES: AtomicUsize = AtomicUsize::new(0);
+static OVERFLOW_REQS: AtomicU64 = AtomicU64::new(0);
+
+static DECODED_IN_FLIGHT_BYTES: AtomicU64 = AtomicU64::new(0);
+static DECODED_IN_FLIGHT_PEAK: AtomicU64 = AtomicU64::new(0);
+static DECODED_CAP_WAITS: AtomicU64 = AtomicU64::new(0);
+
+static FAST_REQS: AtomicU64 = AtomicU64::new(0);
+static FAST_ZLIB: AtomicU64 = AtomicU64::new(0);
+static FAST_BCPACK: AtomicU64 = AtomicU64::new(0);
+static FAST_SCRATCH_REUSES: AtomicU64 = AtomicU64::new(0);
+
+static HIST_LE_2M: AtomicU64 = AtomicU64::new(0);
+static HIST_2M_4M: AtomicU64 = AtomicU64::new(0);
+static HIST_4M_8M: AtomicU64 = AtomicU64::new(0);
+static HIST_GT_8M: AtomicU64 = AtomicU64::new(0);
+
+static DIAG_START: OnceLock<std::time::Instant> = OnceLock::new();
+static DIAG_LAST_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Direct OS-backed memory buffer (bypasses mimalloc completely; released via
+/// `VirtualFree(MEM_RELEASE)` on `Drop`).
+struct OsBuf {
+    ptr: *mut u8,
+    alloc_bytes: usize,
+    counts_toward_slab_pool: bool,
+    counts_toward_overflow: bool,
+}
+
+// SAFETY: `OsBuf` uniquely owns its virtual memory region.
+unsafe impl Send for OsBuf {}
+
+impl OsBuf {
+    fn alloc_raw(len: usize) -> Option<(*mut u8, usize)> {
+        if len == 0 {
+            return None;
+        }
+        let alloc_bytes = len.checked_add(4095)? & !4095;
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Memory as mem;
+            use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+            let floor = victory_gpu::um::SPACE.1;
+            let ceiling: usize = 1 << 40;
+            let mut req = mem::MEM_ADDRESS_REQUIREMENTS {
+                LowestStartingAddress: floor as *mut c_void,
+                HighestEndingAddress: ceiling.wrapping_sub(1) as *mut c_void,
+                Alignment: 0,
+            };
+            let mut param = mem::MEM_EXTENDED_PARAMETER::default();
+            param.Anonymous1._bitfield = mem::MemExtendedParameterAddressRequirements as u64;
+            param.Anonymous2.Pointer = (&raw mut req).cast();
+            // SAFETY: allocates fresh private RW pages above title address space.
+            let mut ptr = unsafe {
+                mem::VirtualAlloc2(
+                    GetCurrentProcess(),
+                    std::ptr::null_mut(),
+                    alloc_bytes,
+                    mem::MEM_RESERVE | mem::MEM_COMMIT,
+                    mem::PAGE_READWRITE,
+                    &mut param,
+                    1,
+                )
+            }
+            .cast::<u8>();
+            if ptr.is_null() {
+                // SAFETY: fallback allocation anywhere if above-SPACE.1 is full.
+                ptr = unsafe {
+                    mem::VirtualAlloc(
+                        std::ptr::null(),
+                        alloc_bytes,
+                        mem::MEM_RESERVE | mem::MEM_COMMIT,
+                        mem::PAGE_READWRITE,
+                    )
+                }
+                .cast::<u8>();
+            }
+            if ptr.is_null() {
+                None
+            } else {
+                Some((ptr, alloc_bytes))
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let layout = std::alloc::Layout::from_size_align(alloc_bytes, 4096).ok()?;
+            // SAFETY: non-zero page-aligned layout; zeroed once by OS/allocator.
+            let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+            if ptr.is_null() {
+                None
+            } else {
+                Some((ptr, alloc_bytes))
+            }
+        }
+    }
+
+    fn alloc_slab_slot() -> Option<Self> {
+        let mut cur = SLAB_POOL_COMMITTED_BYTES.load(Ordering::Relaxed);
+        loop {
+            if cur.saturating_add(SLAB_SLOT_BYTES) > SLAB_POOL_MAX_BYTES {
+                return None;
+            }
+            match SLAB_POOL_COMMITTED_BYTES.compare_exchange_weak(
+                cur,
+                cur + SLAB_SLOT_BYTES,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(next) => cur = next,
+            }
+        }
+        match Self::alloc_raw(SLAB_SLOT_BYTES) {
+            Some((ptr, alloc_bytes)) => Some(Self {
+                ptr,
+                alloc_bytes,
+                counts_toward_slab_pool: true,
+                counts_toward_overflow: false,
+            }),
+            None => {
+                SLAB_POOL_COMMITTED_BYTES.fetch_sub(SLAB_SLOT_BYTES, Ordering::Release);
+                None
+            }
+        }
+    }
+
+    fn alloc_overflow(len: usize) -> Option<Self> {
+        let (ptr, alloc_bytes) = Self::alloc_raw(len)?;
+        OVERFLOW_REQS.fetch_add(1, Ordering::Relaxed);
+        OVERFLOW_LIVE_BYTES.fetch_add(alloc_bytes, Ordering::Relaxed);
+        Some(Self {
+            ptr,
+            alloc_bytes,
+            counts_toward_slab_pool: false,
+            counts_toward_overflow: true,
+        })
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self, len: usize) -> &mut [u8] {
+        debug_assert!(len <= self.alloc_bytes);
+        // SAFETY: OS-committed pages are valid initialized writable bytes for `alloc_bytes`.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, len) }
+    }
+
+    #[inline]
+    fn as_ptr(&self) -> *const u8 {
+        self.ptr
+    }
+}
+
+impl Drop for OsBuf {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            #[cfg(windows)]
+            unsafe {
+                windows_sys::Win32::System::Memory::VirtualFree(
+                    self.ptr.cast(),
+                    0,
+                    windows_sys::Win32::System::Memory::MEM_RELEASE,
+                );
+            }
+            #[cfg(not(windows))]
+            unsafe {
+                if let Ok(layout) = std::alloc::Layout::from_size_align(self.alloc_bytes, 4096) {
+                    std::alloc::dealloc(self.ptr, layout);
+                }
+            }
+            if self.counts_toward_slab_pool {
+                SLAB_POOL_COMMITTED_BYTES.fetch_sub(SLAB_SLOT_BYTES, Ordering::Release);
+            }
+            if self.counts_toward_overflow {
+                OVERFLOW_LIVE_BYTES.fetch_sub(self.alloc_bytes, Ordering::Relaxed);
+            }
+            self.ptr = std::ptr::null_mut();
+        }
+    }
+}
+
+enum ScratchSlice<'a> {
+    Empty,
+    Slab(&'a mut [u8]),
+    Overflow(OsBuf, usize),
+}
+
+impl<'a> ScratchSlice<'a> {
+    #[inline]
+    fn as_mut(&mut self) -> &mut [u8] {
+        match self {
+            ScratchSlice::Empty => &mut [],
+            ScratchSlice::Slab(s) => s,
+            ScratchSlice::Overflow(b, len) => b.as_mut_slice(*len),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            ScratchSlice::Empty => &[],
+            ScratchSlice::Slab(s) => s,
+            ScratchSlice::Overflow(b, len) => {
+                // SAFETY: `b` owns `alloc_bytes >= *len` valid initialized bytes.
+                unsafe { std::slice::from_raw_parts(b.as_ptr(), *len) }
+            }
+        }
+    }
+}
+
+struct WorkerScratch {
+    flags: dstorage_fast::Flags,
+    source_slab: Option<OsBuf>,
+    packed_slab: Option<OsBuf>,
+    dest_slab: Option<OsBuf>,
+    pages: Vec<usize>,
+    pages_check: Vec<usize>,
+}
+
+impl WorkerScratch {
+    fn new(flags: dstorage_fast::Flags) -> Self {
+        Self {
+            flags,
+            source_slab: None,
+            packed_slab: None,
+            dest_slab: None,
+            pages: Vec::new(),
+            pages_check: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn acquire<'a>(
+        slot: &'a mut Option<OsBuf>,
+        len: usize,
+        use_slab: bool,
+    ) -> Result<ScratchSlice<'a>, HRESULT> {
+        if len == 0 {
+            return Ok(ScratchSlice::Empty);
+        }
+        if use_slab && len <= SLAB_SLOT_BYTES {
+            if slot.is_some() {
+                FAST_SCRATCH_REUSES.fetch_add(1, Ordering::Relaxed);
+                return Ok(ScratchSlice::Slab(
+                    slot.as_mut().unwrap().as_mut_slice(len),
+                ));
+            }
+            if let Some(buf) = OsBuf::alloc_slab_slot() {
+                let stored = slot.insert(buf);
+                return Ok(ScratchSlice::Slab(stored.as_mut_slice(len)));
+            }
+        }
+        let buf = OsBuf::alloc_overflow(len).ok_or(E_OUTOFMEMORY)?;
+        Ok(ScratchSlice::Overflow(buf, len))
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn retained_slab_bytes(&self) -> usize {
+        self.source_slab.as_ref().map_or(0, |b| b.alloc_bytes)
+            + self.packed_slab.as_ref().map_or(0, |b| b.alloc_bytes)
+            + self.dest_slab.as_ref().map_or(0, |b| b.alloc_bytes)
+    }
+
+    #[inline]
+    fn trim_pages(&mut self) {
+        if self.pages.capacity() > WORKER_PAGES_CAP {
+            self.pages = Vec::new();
+        }
+        if self.pages_check.capacity() > WORKER_PAGES_CAP {
+            self.pages_check = Vec::new();
+        }
+    }
+}
+
+#[inline]
+fn record_size_hist(bytes: usize) {
+    if bytes <= (2 << 20) {
+        HIST_LE_2M.fetch_add(1, Ordering::Relaxed);
+    } else if bytes <= (4 << 20) {
+        HIST_2M_4M.fetch_add(1, Ordering::Relaxed);
+    } else if bytes <= (8 << 20) {
+        HIST_4M_8M.fetch_add(1, Ordering::Relaxed);
+    } else {
+        HIST_GT_8M.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(windows)]
+fn process_rss_mib() -> (f64, f64) {
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut c = PROCESS_MEMORY_COUNTERS {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..unsafe { std::mem::zeroed() }
+    };
+    // SAFETY: `c.cb` matches the struct size.
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+    if ok != 0 {
+        const MIB: f64 = 1024.0 * 1024.0;
+        (c.WorkingSetSize as f64 / MIB, c.PeakWorkingSetSize as f64 / MIB)
+    } else {
+        (0.0, 0.0)
+    }
+}
+
+#[cfg(not(windows))]
+fn process_rss_mib() -> (f64, f64) {
+    (0.0, 0.0)
+}
+
+fn maybe_log_periodic_diag(flags: dstorage_fast::Flags) {
+    let start = DIAG_START.get_or_init(std::time::Instant::now);
+    let now_ms = start.elapsed().as_millis() as u64;
+    let prev = DIAG_LAST_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(prev) < DIAG_PERIOD_MS {
+        return;
+    }
+    if DIAG_LAST_MS
+        .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let (rss_mib, peak_rss_mib) = process_rss_mib();
+    const MIB: f64 = 1024.0 * 1024.0;
+    let slab_pool_mib = SLAB_POOL_COMMITTED_BYTES.load(Ordering::Relaxed) as f64 / MIB;
+    let overflow_live_mib = OVERFLOW_LIVE_BYTES.load(Ordering::Relaxed) as f64 / MIB;
+    let decoded_now_mib = DECODED_IN_FLIGHT_BYTES.load(Ordering::Relaxed) as f64 / MIB;
+    let decoded_peak_mib = DECODED_IN_FLIGHT_PEAK.load(Ordering::Relaxed) as f64 / MIB;
+    let walk_plan_kib = victory_formats::texture::walk_plan_cache_global_bytes() / 1024;
+    tracing::info!(
+        flags = %flags,
+        reqs = FAST_REQS.load(Ordering::Relaxed),
+        zlib = FAST_ZLIB.load(Ordering::Relaxed),
+        bcpack = FAST_BCPACK.load(Ordering::Relaxed),
+        slab_reuses = FAST_SCRATCH_REUSES.load(Ordering::Relaxed),
+        overflow_reqs = OVERFLOW_REQS.load(Ordering::Relaxed),
+        slab_pool_mib = format_args!("{slab_pool_mib:.1}"),
+        overflow_live_mib = format_args!("{overflow_live_mib:.1}"),
+        decoded_in_flight_mib = format_args!("{decoded_now_mib:.1}"),
+        decoded_peak_mib = format_args!("{decoded_peak_mib:.1}"),
+        decoded_cap_waits = DECODED_CAP_WAITS.load(Ordering::Relaxed),
+        walk_plan_kib,
+        hist_le2m = HIST_LE_2M.load(Ordering::Relaxed),
+        hist_2_4m = HIST_2M_4M.load(Ordering::Relaxed),
+        hist_4_8m = HIST_4M_8M.load(Ordering::Relaxed),
+        hist_gt8m = HIST_GT_8M.load(Ordering::Relaxed),
+        rss_mib = format_args!("{rss_mib:.1}"),
+        peak_rss_mib = format_args!("{peak_rss_mib:.1}"),
+        "dstorage_fast: periodic stats"
+    );
+}
+
+/// Fast-path `execute` (`VICTORY_DSTORAGE_FAST`): dispatches each split sub-flag
+/// (`zlib`, `bcpack`, `detile`, `scratch`), uses OS-backed 3×4 MiB worker slabs
+/// (48 MiB global cap) with immediate `VirtualFree` on `>4 MiB` overflow, reuses
+/// built-in `libdeflater` (`inflate_whole`), and emits a 10 s periodic diagnostic log.
+fn execute_fast(
+    request: &Request,
+    queued: &mut Option<victory_gpu::Queued>,
+    scratch: &mut WorkerScratch,
+) -> Result<(), HRESULT> {
+    let flags = scratch.flags;
+    let res = execute_fast_inner(request, queued, scratch);
+    scratch.trim_pages();
+    let reqs = FAST_REQS.fetch_add(1, Ordering::Relaxed) + 1;
+    let peak_req = (request.destination_size as usize)
+        .max(request.source_size as usize)
+        .max(request.intermediate_size as usize);
+    record_size_hist(peak_req);
+    if reqs == 1 {
+        tracing::info!(
+            flags = %flags,
+            slab_pool_cap_mib = SLAB_POOL_MAX_BYTES >> 20,
+            decoded_cap_mib = DECODED_IN_FLIGHT_CAP >> 20,
+            "dstorage_fast: active"
+        );
+    }
+    maybe_log_periodic_diag(flags);
+    res
+}
+
+fn execute_fast_inner(
+    request: &Request,
+    queued: &mut Option<victory_gpu::Queued>,
+    scratch: &mut WorkerScratch,
+) -> Result<(), HRESULT> {
+    let flags = scratch.flags;
+    let options = request.options;
+    let fail = |hr: HRESULT, why: &str| {
+        tracing::warn!(
+            options = format_args!("{options:#x}"),
+            offset = request.offset,
+            source_size = request.source_size,
+            destination_size = request.destination_size,
+            intermediate_size = request.intermediate_size,
+            tag = request.tag,
+            name = text(request.name),
+            hr = format_args!("{:#010x}", hr as u32),
+            "dstorage: request failed: {why}"
+        );
+        hr
+    };
+    if options & !(ZLIB | BCPACK | PAGE_DESTINATION | MEMORY_SOURCE) != 0 {
+        return Err(fail(E_NOTIMPL, "unsupported options"));
+    }
+    if request.source.is_null() || request.destination.is_null() {
+        return Err(fail(E_INVALIDARG, "no source or destination"));
+    }
+    let bc = ((options & BCPACK) >> 1) as u8;
+    let size = request.destination_size as usize;
+    if options & (ZLIB | BCPACK) == 0 {
+        if request.source_size > request.destination_size {
+            return Err(fail(E_INVALIDARG, "source larger than destination"));
+        }
+        let size = request.source_size as usize;
+        return into_destination_fast(request, size, queued, scratch, |out| {
+            read_into(request, out).map(|()| size)
+        })
+        .map_err(|hr| fail(hr, "copying"));
+    }
+    let tables = if bc != 0 {
+        Some(bcpack_tables()?)
+    } else {
+        None
+    };
+
+    let src_len = request.source_size as usize;
+    let src_is_mem = options & MEMORY_SOURCE != 0;
+    let mut source_guard = if !src_is_mem {
+        let mut g = WorkerScratch::acquire(&mut scratch.source_slab, src_len, flags.scratch)
+            .map_err(|hr| fail(hr, "allocating source scratch"))?;
+        read_into(request, g.as_mut()).map_err(|hr| fail(hr, "reading the source"))?;
+        Some(g)
+    } else {
+        None
+    };
+
+    let mut packed_guard: Option<(ScratchSlice<'_>, usize)> = None;
+    if bc != 0 && options & ZLIB != 0 {
+        FAST_ZLIB.fetch_add(1, Ordering::Relaxed);
+        let inter_len = request.intermediate_size as usize;
+        let mut g = WorkerScratch::acquire(&mut scratch.packed_slab, inter_len, flags.scratch)
+            .map_err(|hr| fail(hr, "allocating intermediate scratch"))?;
+        let raw_src: &[u8] = if src_is_mem {
+            // SAFETY: the title's source holds `src_len` bytes until completion.
+            unsafe { std::slice::from_raw_parts(request.source.cast(), src_len) }
+        } else {
+            source_guard.as_ref().map_or(&[], |s| s.as_slice())
+        };
+        let n = if flags.zlib {
+            inflate_whole(raw_src, g.as_mut())
+        } else {
+            inflate(raw_src, g.as_mut())
+        }
+        .map_err(|hr| fail(hr, "zlib"))?;
+        packed_guard = Some((g, n));
+        source_guard = None;
+    }
+
+    let active_src: &[u8] = if let Some((ref g, n)) = packed_guard {
+        &g.as_slice()[..n]
+    } else if src_is_mem {
+        // SAFETY: the title's source holds `src_len` bytes until completion.
+        unsafe { std::slice::from_raw_parts(request.source.cast(), src_len) }
+    } else {
+        source_guard.as_ref().map_or(&[], |s| s.as_slice())
+    };
+
+    let dest_res = into_destination_fast_parts(
+        request,
+        size,
+        queued,
+        flags.scratch,
+        &mut scratch.dest_slab,
+        &mut scratch.pages,
+        &mut scratch.pages_check,
+        |out| match tables {
+            Some(tables) => {
+                FAST_BCPACK.fetch_add(1, Ordering::Relaxed);
+                let r = if flags.bcpack {
+                    bcpack::decode_fast(bc, active_src, out, tables)
+                } else {
+                    bcpack::decode(bc, active_src, out, tables)
+                };
+                r.map(|()| out.len())
+                    .map_err(|e| fail(INVALID_DATA, &e.to_string()))
+            }
+            None => {
+                FAST_ZLIB.fetch_add(1, Ordering::Relaxed);
+                let r = if flags.zlib {
+                    inflate_whole(active_src, out)
+                } else {
+                    inflate(active_src, out)
+                };
+                r.map_err(|hr| fail(hr, "zlib"))
+            }
+        },
+    );
+    drop(packed_guard);
+    drop(source_guard);
+    dest_res?;
+    tracing::trace!(
+        options = format_args!("{options:#x}"),
+        offset = request.offset,
+        size,
+        "dstorage: request done"
+    );
+    Ok(())
+}
+
+fn read_list_into(list: *const usize, offset: usize, len: usize, out: &mut Vec<usize>) {
+    out.clear();
+    let count = (offset + len).div_ceil(PAGE);
+    out.reserve(count);
+    for i in 0..count {
+        // SAFETY: the title passes a page number per 64 KiB of destination.
+        out.push(unsafe { list.add(i).read_volatile() });
+    }
+}
+
+fn page_list_into(list: *const usize, offset: usize, len: usize, out: &mut Vec<usize>) {
+    read_list_into(list, offset, len, out);
+    if super::xmem::pages_known(out, offset, len) {
+        return;
+    }
+    let started = std::time::Instant::now();
+    let mut known = false;
+    while !known && started.elapsed().as_millis() < 1500 {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        read_list_into(list, offset, len, out);
+        known = super::xmem::pages_known(out, offset, len);
+    }
+    tracing::warn!(
+        ms = started.elapsed().as_millis() as u64,
+        known,
+        "dstorage: a destination's page list was not filled in yet"
+    );
+}
+
+fn into_destination_fast(
+    request: &Request,
+    len: usize,
+    queued: &mut Option<victory_gpu::Queued>,
+    scratch: &mut WorkerScratch,
+    fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
+) -> Result<(), HRESULT> {
+    into_destination_fast_parts(
+        request,
+        len,
+        queued,
+        scratch.flags.scratch,
+        &mut scratch.dest_slab,
+        &mut scratch.pages,
+        &mut scratch.pages_check,
+        fill,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn into_destination_fast_parts(
+    request: &Request,
+    len: usize,
+    queued: &mut Option<victory_gpu::Queued>,
+    use_slab: bool,
+    dest_slab: &mut Option<OsBuf>,
+    pages: &mut Vec<usize>,
+    pages_check: &mut Vec<usize>,
+    mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
+) -> Result<(), HRESULT> {
+    if request.options & PAGE_DESTINATION == 0 {
+        if victory_gpu::um::lazy::bound(request.destination as usize, len) {
+            return into_bound_fast(
+                request.destination as usize,
+                len,
+                queued,
+                use_slab,
+                dest_slab,
+                fill,
+            );
+        }
+        let bounce_wc = victory_gpu::um::touches_card(request.destination as usize, len);
+        let coming = victory_gpu::title_memory_coming(&[(request.destination as usize, len)]);
+        let writing = victory_gpu::kernel_writing(request.destination as usize, len);
+        // SAFETY: the title's destination holds `destination_size` bytes, at least `len`.
+        let filled = unsafe {
+            fill_into_destination(request.destination.cast::<u8>(), len, bounce_wc, fill)
+        };
+        drop(writing);
+        drop(coming);
+        let n = match filled {
+            Ok(n) if n <= len => n,
+            Ok(_) => return Err(E_INVALIDARG),
+            Err(e) => {
+                victory_gpu::kernel_will_write(request.destination as usize, len);
+                return Err(e);
+            }
+        };
+        let _ = queued.take();
+        victory_gpu::stream_completed(request.destination as usize, n);
+        return Ok(());
+    }
+    let offset = (request.page_offset & 0xffff) as usize;
+    let list = request.destination.cast();
+    page_list_into(list, offset, len, pages);
+    for _ in 0..3 {
+        into_pages_fast(pages, offset, len, queued, use_slab, dest_slab, &mut fill)?;
+        read_list_into(list, offset, len, pages_check);
+        if pages_check == pages || !super::xmem::pages_known(pages_check, offset, len) {
+            break;
+        }
+        tracing::warn!(
+            list = format_args!("{list:p}"),
+            offset,
+            len,
+            first = pages.first(),
+            first_now = pages_check.first(),
+            "dstorage: a destination's page list changed during the write; written to its new pages too"
+        );
+        std::mem::swap(pages, pages_check);
+    }
+    Ok(())
+}
+
+fn into_bound_fast(
+    at: usize,
+    len: usize,
+    queued: &mut Option<victory_gpu::Queued>,
+    use_slab: bool,
+    dest_slab: &mut Option<OsBuf>,
+    mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
+) -> Result<(), HRESULT> {
+    let coming = victory_gpu::title_memory_coming(&[(at, len)]);
+    let window = victory_gpu::um::lazy::linear(at, len)
+        .filter(|&window| !victory_gpu::um::window_on_card(window, len));
+    let filled = match window {
+        Some(window) => {
+            let _held = victory_gpu::um::hold_window(window, len);
+            victory_gpu::um::window_written(window, len);
+            fill(unsafe { std::slice::from_raw_parts_mut(window as *mut u8, len) })
+        }
+        None => {
+            let mut guard = WorkerScratch::acquire(dest_slab, len, use_slab)?;
+            let data = guard.as_mut();
+            fill(data).and_then(|n| {
+                if n <= len && !victory_gpu::um::lazy::put(at, &data[..n]) {
+                    tracing::warn!(
+                        at = format_args!("{at:#x}"),
+                        len,
+                        "dstorage: a destination's pages were unmapped during the write; its request fails"
+                    );
+                    return Err(E_INVALIDARG);
+                }
+                Ok(n)
+            })
+        }
+    };
+    drop(coming);
+    let n = match filled {
+        Ok(n) if n <= len => n,
+        Ok(_) => return Err(E_INVALIDARG),
+        Err(e) => {
+            victory_gpu::kernel_will_write(at, len);
+            return Err(e);
+        }
+    };
+    let _ = queued.take();
+    victory_gpu::stream_completed(at, n);
+    Ok(())
+}
+
+fn into_pages_fast(
+    pages: &[usize],
+    offset: usize,
+    len: usize,
+    queued: &mut Option<victory_gpu::Queued>,
+    use_slab: bool,
+    dest_slab: &mut Option<OsBuf>,
+    mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
+) -> Result<(), HRESULT> {
+    let shown = super::xmem::shown_at(pages, offset, len);
+    let coming = victory_gpu::title_memory_coming(&shown);
+    if let Some(mut window) =
+        super::xmem::page_window(pages, offset, len).filter(|window| !window.on_card())
+    {
+        let res = fill(window.bytes());
+        drop(coming);
+        match res {
+            Ok(n) if n <= len => {
+                let _ = queued.take();
+                super::xmem::pages_written(pages, offset, n);
+            }
+            Ok(_) => return Err(E_INVALIDARG),
+            Err(e) => {
+                for (at, bytes) in super::xmem::shown_at(pages, offset, len) {
+                    victory_gpu::kernel_will_write(at, bytes);
+                }
+                return Err(e);
+            }
+        }
+        return Ok(());
+    }
+    let mut guard = WorkerScratch::acquire(dest_slab, len, use_slab)?;
+    let data = guard.as_mut();
+    let n = fill(data)?;
+    if n > len {
+        return Err(E_INVALIDARG);
+    }
+    let retries = 12;
+    let mut written = super::xmem::write_physical(pages, offset, &data[..n]);
+    let mut tries = 0;
+    while !written && tries < retries {
+        std::thread::sleep(std::time::Duration::from_millis(
+            (2u64 << tries.min(6)).min(128),
+        ));
+        tries += 1;
+        written = super::xmem::write_physical(pages, offset, &data[..n]);
+    }
+    drop(coming);
+    if written {
+        let _ = queued.take();
+        super::xmem::pages_written(pages, offset, n);
+        if tries > 0 {
+            tracing::info!(
+                offset,
+                len,
+                tries,
+                "dstorage: a destination's physical pages written after a retry"
+            );
+        }
+        Ok(())
+    } else {
+        let known = super::xmem::pages_known(pages, offset, len);
+        tracing::warn!(
+            known,
+            last_error = std::io::Error::last_os_error().raw_os_error(),
+            "dstorage: retries used up"
+        );
+        tracing::warn!(
+            offset,
+            len,
+            pages = pages.len(),
+            "dstorage: a destination's physical pages could not be written (unknown page or a host failure); its request fails"
+        );
+        Err(E_INVALIDARG)
     }
 }
 
@@ -2478,6 +3277,7 @@ mod tests {
             next_seq: 0,
             staged: 0,
             staging,
+            decoded_in_flight: 0,
             starved: false,
             clock: [0; 3],
             now: 0,
@@ -2977,5 +3777,149 @@ mod tests {
         };
         assert_eq!(err, Err(INVALID_DATA));
         assert!(untouched.iter().all(|&b| b == 0x5A));
+    }
+
+    #[test]
+    fn dstorage_fast_execute_matches_default_with_scratch_reuse() {
+        with_test_tables();
+        let plain = pattern(64 * 1024);
+        let packed_plain = compress_zlib(&plain);
+        let packed_bc4 = compress_zlib(&BC4_STREAM);
+
+        let mut blob = Vec::new();
+        let off_raw = blob.len() as u64;
+        blob.extend_from_slice(&plain);
+        let off_zlib = blob.len() as u64;
+        blob.extend_from_slice(&packed_plain);
+        let off_bc4 = blob.len() as u64;
+        blob.extend_from_slice(&BC4_STREAM);
+        let off_zlib_bc4 = blob.len() as u64;
+        blob.extend_from_slice(&packed_bc4);
+
+        let (_dir, file) = file_with(&blob);
+        for flags in [
+            dstorage_fast::Flags::all(),
+            dstorage_fast::Flags {
+                zlib: true,
+                bcpack: false,
+                detile: false,
+                scratch: false,
+            },
+            dstorage_fast::Flags {
+                zlib: false,
+                bcpack: true,
+                detile: false,
+                scratch: true,
+            },
+        ] {
+            let mut scratch = WorkerScratch::new(flags);
+            for _ in 0..2 {
+                let mut a = vec![0u8; plain.len()];
+                let mut b = vec![0u8; plain.len()];
+                let ra = request(0, a.as_mut_ptr().cast(), a.len(), file, off_raw, plain.len());
+                let rb = request(0, b.as_mut_ptr().cast(), b.len(), file, off_raw, plain.len());
+                assert_eq!(execute(&ra), Ok(()));
+                assert_eq!(execute_fast(&rb, &mut None, &mut scratch), Ok(()));
+                assert_eq!(a, b);
+
+                let mut a = vec![0u8; plain.len()];
+                let mut b = vec![0u8; plain.len()];
+                let ra = request(ZLIB, a.as_mut_ptr().cast(), a.len(), file, off_zlib, packed_plain.len());
+                let rb = request(ZLIB, b.as_mut_ptr().cast(), b.len(), file, off_zlib, packed_plain.len());
+                assert_eq!(execute(&ra), Ok(()));
+                assert_eq!(execute_fast(&rb, &mut None, &mut scratch), Ok(()));
+                assert_eq!(a, b);
+
+                let (mut a, mut b) = ([0u8; 16], [0u8; 16]);
+                let ra = request(4 << 1, a.as_mut_ptr().cast(), 16, file, off_bc4, BC4_STREAM.len());
+                let rb = request(4 << 1, b.as_mut_ptr().cast(), 16, file, off_bc4, BC4_STREAM.len());
+                assert_eq!(execute(&ra), Ok(()));
+                assert_eq!(execute_fast(&rb, &mut None, &mut scratch), Ok(()));
+                assert_eq!(a, b);
+
+                let (mut a, mut b) = ([0u8; 16], [0u8; 16]);
+                let mut ra = request(ZLIB | (4 << 1), a.as_mut_ptr().cast(), 16, file, off_zlib_bc4, packed_bc4.len());
+                let mut rb = request(ZLIB | (4 << 1), b.as_mut_ptr().cast(), 16, file, off_zlib_bc4, packed_bc4.len());
+                ra.intermediate_size = BC4_STREAM.len() as u32;
+                rb.intermediate_size = BC4_STREAM.len() as u32;
+                assert_eq!(execute(&ra), Ok(()));
+                assert_eq!(execute_fast(&rb, &mut None, &mut scratch), Ok(()));
+                assert_eq!(a, b);
+            }
+        }
+    }
+
+    #[test]
+    fn dstorage_fast_os_slab_cap_and_immediate_overflow_free() {
+        let mut scratch = WorkerScratch::new(dstorage_fast::Flags::all());
+
+        let huge_dummy = vec![0u8; 8 << 20];
+        let (_dir_huge, file_huge) = file_with(&huge_dummy);
+        let mut huge_out = vec![0u8; 4096];
+        let req_huge = request(
+            ZLIB,
+            huge_out.as_mut_ptr().cast(),
+            huge_out.len(),
+            file_huge,
+            0,
+            huge_dummy.len(),
+        );
+        let overflow_before = OVERFLOW_REQS.load(Ordering::Relaxed);
+        assert!(execute_fast(&req_huge, &mut None, &mut scratch).is_err());
+        assert!(
+            OVERFLOW_REQS.load(Ordering::Relaxed) > overflow_before,
+            "8 MiB request must take overflow path"
+        );
+        assert_eq!(
+            OVERFLOW_LIVE_BYTES.load(Ordering::Relaxed),
+            0,
+            "oversized OS buffer must VirtualFree immediately on return"
+        );
+        assert_eq!(
+            scratch.retained_slab_bytes(),
+            0,
+            "oversized request must not commit a persistent slab"
+        );
+        drop(huge_dummy);
+
+        let plain = pattern(256 << 10);
+        let packed = compress_zlib(&plain);
+        let (_dir, file) = file_with(&packed);
+        let mut out = vec![0u8; plain.len()];
+        let req_norm = request(
+            ZLIB,
+            out.as_mut_ptr().cast(),
+            out.len(),
+            file,
+            0,
+            packed.len(),
+        );
+        assert_eq!(execute_fast(&req_norm, &mut None, &mut scratch), Ok(()));
+        assert_eq!(out, plain);
+        assert_eq!(scratch.retained_slab_bytes(), SLAB_SLOT_BYTES);
+        assert!(SLAB_POOL_COMMITTED_BYTES.load(Ordering::Relaxed) <= SLAB_POOL_MAX_BYTES);
+
+        let reuses_before = FAST_SCRATCH_REUSES.load(Ordering::Relaxed);
+        assert_eq!(execute_fast(&req_norm, &mut None, &mut scratch), Ok(()));
+        assert!(
+            FAST_SCRATCH_REUSES.load(Ordering::Relaxed) > reuses_before,
+            "normal <= 4 MiB request must reuse warm OS slab"
+        );
+
+        let mut workers: Vec<WorkerScratch> = (0..5)
+            .map(|_| WorkerScratch::new(dstorage_fast::Flags::all()))
+            .collect();
+        for w in &mut workers {
+            let _ = WorkerScratch::acquire(&mut w.source_slab, 64 << 10, true).unwrap();
+            let _ = WorkerScratch::acquire(&mut w.packed_slab, 64 << 10, true).unwrap();
+            let _ = WorkerScratch::acquire(&mut w.dest_slab, 64 << 10, true).unwrap();
+        }
+        assert!(
+            SLAB_POOL_COMMITTED_BYTES.load(Ordering::Relaxed) <= SLAB_POOL_MAX_BYTES,
+            "global slab pool must never exceed 48 MiB"
+        );
+        drop(workers);
+        drop(scratch);
+        assert_eq!(OVERFLOW_LIVE_BYTES.load(Ordering::Relaxed), 0);
     }
 }

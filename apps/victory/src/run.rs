@@ -153,6 +153,7 @@ pub fn run(
     if execute && std::env::var("VICTORY_WARM").map_or(true, |v| v != "0") {
         victory_hle::known_pipelines::prepare_start()?;
     }
+    let mut host_fsr_serving = false;
     let image = if let Some(preset) = fsr {
         let output = fsr_output.map_or([3840, 2160], |(w, h)| [w, h]);
         fsr::prepare_fsr(&mut prepared, preset, output)?;
@@ -192,6 +193,15 @@ pub fn run(
             victory_hle::modules::fidelityfx::use_host_dir(dir)
                 .map_err(anyhow::Error::msg)
                 .with_context(|| format!("loading FSR 4.1 from {}", dir.display()))?;
+            host_fsr_serving = true;
+            if std::env::var_os("VICTORY_FIDELITYFX_FRAMEGEN")
+                .is_some_and(|v| v == "1" || v == "4")
+            {
+                match victory_hle::modules::fidelityfx::use_frame_generation(dir) {
+                    Ok(dll) => println!("frame gen      {dll}"),
+                    Err(why) => eprintln!("VIctory: no frame generation: {why}"),
+                }
+            }
         }
         victory_loader::load(&prepared, &images)?
     };
@@ -245,6 +255,7 @@ pub fn run(
     // `VICTORY_FSR_HOST=1` serves FidelityFX on the host instead;
     // `VICTORY_UPSCALER` always wins over this default.
     if matches!(console, Console::SeriesS)
+        && !host_fsr_serving
         && std::env::var("VICTORY_UPSCALER").map_or(true, |v| v.trim().is_empty())
     {
         // SAFETY: no title code has run yet.

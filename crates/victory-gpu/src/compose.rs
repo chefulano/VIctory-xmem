@@ -13,9 +13,12 @@ use windows::core::{PCSTR, s};
 use crate::host::Host;
 
 const SOURCE: &str = r#"
-#define RS "DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+#define RS "RootConstants(num32BitConstants=4, b0, visibility=SHADER_VISIBILITY_PIXEL), DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), SRV(t2, visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+cbuffer Tone : register(b0) { float sharpen; float shadow_lift; uint tone; uint unused; };
 Texture2D<float4> scene : register(t0);
 Texture2D<float4> over : register(t1);
+// The ambient stand-in's night gate (ambient.rs NIGHT_AT, x), or a zeroed buffer.
+StructuredBuffer<float4> night : register(t2);
 SamplerState smooth_ : register(s0);
 struct V { float4 at : SV_Position; float2 uv : TEXCOORD0; };
 [RootSignature(RS)]
@@ -28,6 +31,31 @@ V vs(uint id : SV_VertexID) {
 [RootSignature(RS)]
 float4 ps(V v) : SV_Target {
     float4 s = scene.SampleLevel(smooth_, v.uv, 0);
+    if (tone != 0 && sharpen > 0.0) {
+        uint sw, sh;
+        scene.GetDimensions(sw, sh);
+        if (sw > 1 && sh > 1) {
+            float2 px = float2(1.0 / sw, 1.0 / sh);
+            float3 n = scene.SampleLevel(smooth_, v.uv + float2(0.0, -px.y), 0).rgb;
+            float3 so = scene.SampleLevel(smooth_, v.uv + float2(0.0, px.y), 0).rgb;
+            float3 e = scene.SampleLevel(smooth_, v.uv + float2(px.x, 0.0), 0).rgb;
+            float3 w = scene.SampleLevel(smooth_, v.uv + float2(-px.x, 0.0), 0).rgb;
+            float3 c = s.rgb;
+            float3 mn = min(c, min(min(n, so), min(e, w)));
+            float3 mx = max(c, max(max(n, so), max(e, w)));
+            float3 amp = sqrt(saturate(min(mn, 1.0 - mx) / max(mx, 1e-4)));
+            float3 weight = amp * (-sharpen * 0.2);
+            // Attenuate in deep shadows to avoid sharpening grain in dark areas.
+            weight *= smoothstep(0.03, 0.12, dot(c, float3(0.2126, 0.7152, 0.0722)));
+            s.rgb = saturate((c + (n + so + e + w) * weight) / (1.0 + 4.0 * weight));
+        }
+    }
+    if (tone != 0 && shadow_lift > 0.0) {
+        // After CAS, before the interface goes over: pure black stays 0, highlights stay intact.
+        float lift = shadow_lift * saturate(night[0].x);
+        float l = dot(s.rgb, float3(0.2126, 0.7152, 0.0722));
+        if (lift > 0.0 && l > 1e-5) s.rgb = saturate(s.rgb * (1.0 + lift * exp(-l / 0.14)));
+    }
     float4 o = over.SampleLevel(smooth_, v.uv, 0);
     return float4(max(o.rgb + s.rgb * (1 - saturate(o.a)), 0), 1);
 }
@@ -39,12 +67,68 @@ float4 plane(V v) : SV_Target {
 }
 "#;
 
+/// Parses a `0.0..=1.0` display tone strength (default `0.0` when unset,
+/// non-positive, or invalid).
+fn parse_strength(val: &str) -> f32 {
+    val.trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map_or(0.0, |v| v.clamp(0.0, 1.0))
+}
+
+/// Optional 5-tap dark-attenuated Contrast Adaptive Sharpening on the 3D scene
+/// plane only (`VICTORY_SHARPEN=0.0..=1.0`, default `0.0`). Never touches the
+/// native UI overlay plane (`over`).
+fn sharpen() -> f32 {
+    static SHARP: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *SHARP.get_or_init(|| {
+        let s = parse_strength(&std::env::var("VICTORY_SHARPEN").unwrap_or_default());
+        if s > 0.0 {
+            tracing::info!(
+                sharpen = s,
+                "scene CAS sharpening active in display composer (VICTORY_SHARPEN)"
+            );
+        }
+        s
+    })
+}
+
+/// Night-gated shadow toe on the scene plane (`VICTORY_SHADOW_LIFT=0.0..=1.0`,
+/// default `0.0`): `gain = 1 + lift * night_gate * exp(-l / 0.14)`, after CAS.
+fn shadow_lift() -> f32 {
+    static LIFT: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *LIFT.get_or_init(|| {
+        let v = parse_strength(&std::env::var("VICTORY_SHADOW_LIFT").unwrap_or_default());
+        if v > 0.0 {
+            tracing::info!(
+                lift = v,
+                "night-gated shadow toe active in display composer (VICTORY_SHADOW_LIFT)"
+            );
+        }
+        v
+    })
+}
+
+/// A zeroed buffer the night gate's root view points at when the stand-in is
+/// inactive, so the composer never binds a null root descriptor.
+fn zero_va(host: &Host) -> windows::core::Result<u64> {
+    static ZERO: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
+    let buffer = ZERO
+        .get_or_init(|| host.uav_buffer(256))
+        .as_ref()
+        .ok_or_else(windows::core::Error::empty)?;
+    // SAFETY: a live buffer of ours.
+    Ok(unsafe { buffer.GetGPUVirtualAddress() })
+}
+
 pub(crate) struct Composer {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
     plane: ID3D12PipelineState,
     views: Vec<ID3D12DescriptorHeap>,
     step: u32,
+    zero: u64,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Composer {}
@@ -122,6 +206,7 @@ impl Composer {
                 views: Vec::new(),
                 step: device
                     .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
+                zero: zero_va(host)?,
             })
         }
     }
@@ -144,9 +229,36 @@ impl Composer {
         back_size: (u32, u32),
         rect: (u32, u32, u32, u32),
     ) -> windows::core::Result<()> {
+        self.record_tone(host, slot, list, planes, back, back_size, rect, true)
+    }
+
+    /// [`record`](Self::record), applying scene CAS and shadow toe only when
+    /// `tone` is true (so tone runs once on the scene, before UI composition).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_tone(
+        &mut self,
+        host: &Host,
+        slot: usize,
+        list: &ID3D12GraphicsCommandList,
+        planes: [(&ID3D12Resource, DXGI_FORMAT); 2],
+        back: &ID3D12Resource,
+        back_size: (u32, u32),
+        rect: (u32, u32, u32, u32),
+        tone: bool,
+    ) -> windows::core::Result<()> {
         let pso = self.pso.clone();
         let black = [0.0, 0.0, 0.0, 1.0];
-        self.draw(host, slot, list, &pso, planes, (back, back_size), rect, black)
+        self.draw(
+            host,
+            slot,
+            list,
+            &pso,
+            planes,
+            (back, back_size),
+            rect,
+            black,
+            tone,
+        )
     }
 
     /// `plane` (pixel-shader readable) scaled into `rect` of `target` (a
@@ -165,7 +277,17 @@ impl Composer {
     ) -> windows::core::Result<()> {
         let pso = self.plane.clone();
         let clear = [0.0; 4];
-        self.draw(host, slot, list, &pso, [plane, plane], (target, size), rect, clear)
+        self.draw(
+            host,
+            slot,
+            list,
+            &pso,
+            [plane, plane],
+            (target, size),
+            rect,
+            clear,
+            false,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -179,6 +301,7 @@ impl Composer {
         (back, (back_width, back_height)): (&ID3D12Resource, (u32, u32)),
         (left, top, width, height): (u32, u32, u32, u32),
         around: [f32; 4],
+        tone: bool,
     ) -> windows::core::Result<()> {
         while self.views.len() <= slot {
             let heap = unsafe {
@@ -226,7 +349,18 @@ impl Composer {
             list.SetDescriptorHeaps(&[Some(views.clone())]);
             list.SetGraphicsRootSignature(&self.root);
             list.SetPipelineState(pso);
-            list.SetGraphicsRootDescriptorTable(0, gpu);
+            let words = [
+                sharpen().to_bits(),
+                shadow_lift().to_bits(),
+                u32::from(tone),
+                0u32,
+            ];
+            list.SetGraphicsRoot32BitConstants(0, 4, words.as_ptr().cast(), 0);
+            list.SetGraphicsRootDescriptorTable(1, gpu);
+            list.SetGraphicsRootShaderResourceView(
+                2,
+                crate::ambient::night_gate_va().unwrap_or(self.zero),
+            );
             list.IASetPrimitiveTopology(
                 windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
             );
@@ -382,5 +516,29 @@ mod tests {
             }
             eprintln!("D3D12 display-plane readback RGBA: {pixels:?}");
         }
+    }
+
+    #[test]
+    fn compiles_all_composer_shaders() {
+        compile(s!("vs"), s!("vs_5_1")).unwrap();
+        compile(s!("ps"), s!("ps_5_1")).unwrap();
+        compile(s!("plane"), s!("ps_5_1")).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tone_tests {
+    use super::parse_strength;
+
+    #[test]
+    fn strength_setting_parses_defaults_and_clamps() {
+        assert_eq!(parse_strength(""), 0.0);
+        assert_eq!(parse_strength("0"), 0.0);
+        assert_eq!(parse_strength("-0.5"), 0.0);
+        assert_eq!(parse_strength("NaN"), 0.0);
+        assert_eq!(parse_strength("inf"), 0.0);
+        assert_eq!(parse_strength("0.35"), 0.35);
+        assert_eq!(parse_strength(" 0.6 "), 0.6);
+        assert_eq!(parse_strength("2.5"), 1.0);
     }
 }

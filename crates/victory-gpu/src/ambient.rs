@@ -455,6 +455,82 @@ fn shade() -> [f32; 2] {
     })
 }
 
+/// `VICTORY_AMBIENT_NIGHT=1[,<floor>]` (unset/0: off, shaders compiled unchanged).
+/// `VICTORY_AMBIENT_NIGHT_GATE=<hi>,<width>`: the gate is 1 at or under `hi - width`
+/// and 0 at or over `hi`, driven by the slow mean's luma (default `0.04,0.028`,
+/// keeping daytime interiors untouched while lifting real night scenes).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Night {
+    floor: f32,
+    most: f32,
+    sky_w: f32,
+    kill: f32,
+    gate_hi: f32,
+    gate_width: f32,
+    slew_s: f32,
+}
+
+fn night_from(set: &str, gate: Option<&str>) -> Option<Night> {
+    let mut parts = set.split(',').map(str::trim);
+    if !matches!(parts.next(), Some("1" | "on")) {
+        return None;
+    }
+    let num = |v: Option<&str>| v.and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite());
+    let floor = num(parts.next()).unwrap_or(0.02).clamp(0.0, 0.025);
+    let mut g = gate.unwrap_or("").split(',').map(str::trim);
+    let gate_hi = num(g.next()).filter(|v| *v > 0.0).unwrap_or(0.04);
+    let gate_width = num(g.next())
+        .filter(|v| *v > 0.0)
+        .unwrap_or(0.028)
+        .min(gate_hi);
+    Some(Night {
+        floor,
+        most: 4.0,
+        sky_w: 0.05,
+        kill: 0.5,
+        gate_hi,
+        gate_width,
+        slew_s: 1.75,
+    })
+}
+
+fn night() -> Option<Night> {
+    static SET: OnceLock<Option<Night>> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let n = night_from(
+            &std::env::var("VICTORY_AMBIENT_NIGHT").unwrap_or_default(),
+            std::env::var("VICTORY_AMBIENT_NIGHT_GATE").ok().as_deref(),
+        );
+        if let Some(n) = n {
+            tracing::info!(
+                ?n,
+                "ambient stand-in night lift enabled (VICTORY_AMBIENT_NIGHT=1)"
+            );
+        }
+        n
+    })
+}
+
+/// Preprocessor defines for the night lift path (`AMBIENT_NIGHT 0`: compiled out).
+fn night_defines(night: Option<Night>) -> String {
+    match night {
+        None => "#define AMBIENT_NIGHT 0\n".to_owned(),
+        Some(n) => format!(
+            "#define AMBIENT_NIGHT 1\n\
+             #define NIGHT_FLOOR {:.6}\n\
+             #define NIGHT_MOST {:.6}\n\
+             #define NIGHT_SKY_W {:.6}\n\
+             #define NIGHT_SKY_DARK 0.05\n\
+             #define NIGHT_KILL {:.6}\n\
+             #define NIGHT_GATE_HI {:.6}\n\
+             #define NIGHT_GATE_WIDTH {:.6}\n\
+             #define NIGHT_SLEW_S {:.6}\n\
+             #define NIGHT_TINT float3(0.92, 0.96, 1.05)\n",
+            n.floor, n.most, n.sky_w, n.kill, n.gate_hi, n.gate_width, n.slew_s
+        ),
+    }
+}
+
 const SOURCE: &str = r#"
 #define RS "RootConstants(num32BitConstants=17, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3)"
 #define CX 64
@@ -462,6 +538,10 @@ const SOURCE: &str = r#"
 #define CELLS (CX * CY)
 #define PX 160
 #define PY 90
+#define NIGHT_AT (2 * CELLS + 1)
+#ifndef AMBIENT_NIGHT
+#define AMBIENT_NIGHT 0
+#endif
 #define BINS 32
 // Where in `stats` (256 bytes; bytes 0..16 belong to `lightprobe`) the scale
 // of the cells as they are now to the slow mean is (`mean`, `gather`).
@@ -483,6 +563,11 @@ RWStructuredBuffer<float4> points : register(u2);
 // what the title's resolve left, what was found and what was written.
 RWByteAddressBuffer stats : register(u3);
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+
+#if AMBIENT_NIGHT
+// Night gate (0 by day so daylight ambient values remain unchanged).
+float night_gate() { return saturate(cells[NIGHT_AT].x); }
+#endif
 
 // The octave of a brightness among BINS (0: black, below 2^-16).
 uint octave(float l) {
@@ -530,6 +615,19 @@ void keep(uint3 at : SV_DispatchThreadID) {
     }
     cells[at.y * CX + at.x] = float4(sum / 25.0, 1.0);
 }
+#if AMBIENT_NIGHT
+// Slew-limited follow (full swing in NIGHT_SLEW_S) of how dark the slow mean is,
+// stored in its own float4 (NIGHT_AT; zeroed at creation, no other pass writes it).
+// x: the gate, y: its target, z: L_env, w: 1 once written.
+void night_update() {
+    float l_env = dot(cells[CELLS].rgb, LUMA);
+    float raw = saturate((NIGHT_GATE_HI - l_env) / NIGHT_GATE_WIDTH);
+    float g = saturate(cells[NIGHT_AT].x);
+    float stepv = saturate(dt / NIGHT_SLEW_S);
+    g = saturate(g + clamp(raw - g, -stepv, stepv));
+    cells[NIGHT_AT] = float4(g, raw, l_env, 1.0);
+}
+#endif
 groupshared uint gs_bins[BINS];
 groupshared float gs_cap;
 groupshared float3 gs_part[64];
@@ -584,6 +682,9 @@ void mean(uint gi : SV_GroupIndex) {
     float age = was.a > 0.0 && !jumped ? was.a + dt : 0.001;
     float3 slow = was.a > 0.0 ? lerp(was.rgb, now, jumped ? 1.0 : share) : now;
     cells[CELLS] = float4(slow, age);
+#if AMBIENT_NIGHT
+    night_update();
+#endif
     // The cells as they are now, brighter than the slow mean, are scaled down
     // to it (`gather`): the light rises as the slow mean does, and falls at once.
     stats.Store(SCALE_AT, asuint(min(1.0, max(dot(slow, LUMA), 1e-9) / a)));
@@ -596,7 +697,15 @@ void mean(uint gi : SV_GroupIndex) {
 void place(uint3 at : SV_DispatchThreadID) {
     float2 size = float2(width, height);
     float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(CX, CY)), size);
+#if AMBIENT_NIGHT
+    float4 placed = float4(p, p.z * p.z);
+    float ng = night_gate();
+    uint j = at.y * CX + at.x;
+    if (ng > 0.0 && p.z >= 900.0 && dot(cells[j].rgb, LUMA) < NIGHT_SKY_DARK) placed.w *= lerp(1.0, NIGHT_SKY_W, ng);
+    cells[CELLS + 1 + j] = placed;
+#else
     cells[CELLS + 1 + at.y * CX + at.x] = float4(p, p.z * p.z);
+#endif
 }
 #endif
 
@@ -703,6 +812,19 @@ bool is_garbage_probe(float3 c) {
     return false;
 }
 
+#if AMBIENT_NIGHT
+bool is_garbage_probe_night(float3 c, float ng) {
+    if (filter <= 0.5) return false;
+    if (c.g < 0.5 * min(c.r, c.b) && max(c.r, c.b) > 0.02) return true;
+    if (c.g > 1.8 * max(c.r, c.b) && c.g > 0.05) return true;
+#if FILTER_BLUE
+    // At night only an extreme electric-blue spike is garbage: cool moonlight and blue neon stay.
+    if (filter > 1.5 && c.b > lerp(2.5, 3.5, ng) * c.g && c.b > lerp(1.0, 2.0, ng) * c.r && c.b > lerp(0.02, 0.25, ng)) return true;
+#endif
+    return false;
+}
+#endif
+
 #ifdef HOLD
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
@@ -713,10 +835,19 @@ void hold(uint3 at : SV_DispatchThreadID) {
     float cap = max(air * dot(cells[CELLS].rgb, LUMA), 1e-6);
     float3 c = unpack(light[at.xy]);
     c = (any(isnan(c)) || any(isinf(c))) ? 0.0 : max(c, 0.0);
+#if AMBIENT_NIGHT
+    float ng = night_gate();
+    if (ng > 0.0 ? is_garbage_probe_night(c, ng) : is_garbage_probe(c)) c = 0.0;
+    float kill_cap = ng > 0.0 ? max(cap, NIGHT_KILL * ng) : cap;
+    float cmax = max(c.r, max(c.g, c.b));
+    float cmin = min(c.r, min(c.g, c.b));
+    if (cmax > 6.0 * kill_cap && cmin < 0.05 * cmax) c = 0.0;
+#else
     if (is_garbage_probe(c)) c = 0.0;
     float cmax = max(c.r, max(c.g, c.b));
     float cmin = min(c.r, min(c.g, c.b));
     if (cmax > 6.0 * cap && cmin < 0.05 * cmax) c = 0.0;
+#endif
     float has = max(dot(c, LUMA), 0.0);
     light[at.xy] = pack(c / (1.0 + has / cap));
 }
@@ -733,10 +864,19 @@ void hold_f(uint3 at : SV_DispatchThreadID) {
     float cap = max(air * dot(cells[CELLS].rgb, LUMA), 1e-6);
     float3 c = reflected_f[at.xy];
     c = (any(isnan(c)) || any(isinf(c))) ? 0.0 : max(c, 0.0);
+#if AMBIENT_NIGHT
+    float ng = night_gate();
+    if (ng > 0.0 ? is_garbage_probe_night(c, ng) : is_garbage_probe(c)) c = 0.0;
+    float kill_cap = ng > 0.0 ? max(cap, NIGHT_KILL * ng) : cap;
+    float cmax = max(c.r, max(c.g, c.b));
+    float cmin = min(c.r, min(c.g, c.b));
+    if (cmax > 6.0 * kill_cap && cmin < 0.05 * cmax) c = 0.0;
+#else
     if (is_garbage_probe(c)) c = 0.0;
     float cmax = max(c.r, max(c.g, c.b));
     float cmin = min(c.r, min(c.g, c.b));
     if (cmax > 6.0 * cap && cmin < 0.05 * cmax) c = 0.0;
+#endif
     float has = max(dot(c, LUMA), 0.0);
     reflected_f[at.xy] = c / (1.0 + has / cap);
 }
@@ -789,7 +929,14 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     float3 was = reflected[at.xy];
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
     // Reject uninitialized/corrupted magenta, green, or electric-blue reflection probes.
+#if AMBIENT_NIGHT
+    {
+        float ng = night_gate();
+        if (ng > 0.0 ? is_garbage_probe_night(was, ng) : is_garbage_probe(was)) was = 0.0;
+    }
+#else
     if (is_garbage_probe(was)) was = 0.0;
+#endif
     float has = dot(was, LUMA);
     was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
     reflected[at.xy] = lerp(found, was, constant);
@@ -869,6 +1016,25 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
     float3 written = max(was, found * least);
+#if AMBIENT_NIGHT
+    // Recomputed only while the night gate is open; by day `written` and `found` stay untouched.
+    float ng = night_gate();
+    [branch] if (ng > 0.0) {
+        float open_n = lerp(open, lerp(1.0, open, 0.55), ng);
+        float3 fn_ = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
+        fn_ = clamp(fn_, lerp(0.2, 0.45, ng) * all, 2.5 * all);
+        fn_ = lerp(fn_, cells[CELLS].rgb, 0.2) * level * open_n;
+        fn_ = max(fn_, NIGHT_TINT * (NIGHT_FLOOR * open_n * ng));
+        float3 was_n = unpack(light[p]);
+        if (is_garbage_probe_night(was_n, ng)) was_n = 0.0;
+        float most_n = lerp(most, max(most, NIGHT_MOST), ng);
+        float bound_n = fresh > 0.0 ? lerp(1.0, most_n, saturate(cells[CELLS].a / fresh)) : most_n;
+        float top_n = max(dot(fn_, LUMA) * bound_n, 1e-6);
+        was_n *= min(1.0, top_n / max(dot(was_n, LUMA), 1e-6));
+        found = fn_;
+        written = max(was_n, fn_ * least);
+    }
+#endif
     light[p] = pack(written);
     if (probe != 0 && (at.x & 15) == 0 && (at.y & 15) == 0) {
         uint ignored;
@@ -883,7 +1049,9 @@ void raise(uint3 at : SV_DispatchThreadID) {
 
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
-const CELL_BYTES: u64 = (2 * CELLS + 1) * 16;
+/// The night gate's float4, after the cells' places (`VICTORY_AMBIENT_NIGHT`).
+const NIGHT_AT: u64 = 2 * CELLS + 1;
+const CELL_BYTES: u64 = (NIGHT_AT + 1) * 16;
 const POINT_BYTES: u64 = 160 * 90 * 48;
 /// Where the slow mean is among the cells (float4s).
 pub(crate) const CELLS_AT: u32 = CELLS as u32;
@@ -913,6 +1081,7 @@ fn make(
     buffer: impl Fn(u64) -> Option<ID3D12Resource>,
 ) -> windows::core::Result<Pass> {
     let filter_blue = u32::from(blue_filter());
+    let night_defs = night_defines(night());
     if filter_blue != 0 {
         tracing::info!(
             "diffuse & reflection probe blue filter enabled (VICTORY_AMBIENT_BLUE_FILTER=1)"
@@ -921,7 +1090,7 @@ fn make(
     let mut root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
         let code = crate::host::compile(
-            &format!("#define {part}\n#define FILTER_BLUE {filter_blue}\n{SOURCE}"),
+            &format!("#define {part}\n#define FILTER_BLUE {filter_blue}\n{night_defs}{SOURCE}"),
             entry,
             s!("cs_5_1"),
         )?;
@@ -972,8 +1141,9 @@ fn make(
     })
 }
 
+static PASS: OnceLock<Option<Pass>> = OnceLock::new();
+
 fn pass() -> Option<&'static Pass> {
-    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
     PASS.get_or_init(|| {
         let host = host()?;
         make(&host.device, |bytes| host.uav_buffer(bytes))
@@ -981,6 +1151,18 @@ fn pass() -> Option<&'static Pass> {
             .ok()
     })
     .as_ref()
+}
+
+/// GPU address of the night gate's float4 (`x`: the gate in `0..=1`), for the
+/// display composer: only once the passes exist, the stand-in is on, and the
+/// night lift is requested.
+pub(crate) fn night_gate_va() -> Option<u64> {
+    if night().is_none() || !on() {
+        return None;
+    }
+    let pass = PASS.get()?.as_ref()?;
+    // SAFETY: a live buffer of ours (the passes are never dropped).
+    Some(unsafe { pass.cells.GetGPUVirtualAddress() } + NIGHT_AT * 16)
 }
 
 /// The probe's sums and the cells (with the slow mean), once the passes are
@@ -1283,5 +1465,51 @@ mod tests {
             return;
         };
         make(&host.device, |bytes| host.uav_buffer(bytes)).expect("the passes");
+    }
+
+    #[test]
+    fn the_night_slot_is_inside_the_cells_and_past_every_writer() {
+        assert_eq!(CELL_BYTES, (NIGHT_AT + 1) * 16);
+        assert!(NIGHT_AT > 2 * CELLS);
+    }
+
+    #[test]
+    fn night_setting_parses_defaults_and_clamps() {
+        assert_eq!(night_from("", None), None);
+        assert_eq!(night_from("0", None), None);
+        let d = night_from("1", None).unwrap();
+        assert_eq!((d.floor, d.gate_hi, d.gate_width), (0.02, 0.04, 0.028));
+        let n = night_from("1,0.5", Some("0.20,0.16")).unwrap();
+        assert_eq!((n.floor, n.gate_hi, n.gate_width), (0.025, 0.20, 0.16));
+    }
+
+    #[test]
+    fn night_off_compiles_byte_for_byte_identical_and_night_on_compiles() {
+        for fb in [0u32, 1] {
+            for (part, entry) in [
+                ("KEEP", s!("keep")),
+                ("KEEP", s!("mean")),
+                ("PLACE", s!("place")),
+                ("GATHER", s!("gather")),
+                ("RAISE", s!("raise")),
+                ("AIR", s!("clear_air")),
+                ("HOLD", s!("hold")),
+                ("HOLDF", s!("hold_f")),
+                ("REFLECT", s!("reflect_light")),
+            ] {
+                let head = format!("#define {part}\n#define FILTER_BLUE {fb}\n");
+                let a = crate::host::compile(&format!("{head}{SOURCE}"), entry, s!("cs_5_1"))
+                    .unwrap();
+                let b = crate::host::compile(
+                    &format!("{head}{}{SOURCE}", night_defines(None)),
+                    entry,
+                    s!("cs_5_1"),
+                )
+                .unwrap();
+                assert_eq!(a, b, "{part} fb={fb}");
+                let on = night_defines(night_from("1", None));
+                crate::host::compile(&format!("{head}{on}{SOURCE}"), entry, s!("cs_5_1")).unwrap();
+            }
+        }
     }
 }

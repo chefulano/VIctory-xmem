@@ -9643,6 +9643,9 @@ impl Host {
         });
         // An interface the generator would have to take apart goes into S.
         let scene_over = overlay.filter(|_| ui.is_none());
+        // Apply scene CAS and shadow toe once, before the interface: in the
+        // pre-FG composite when the interface is drawn into S, else in the final pass.
+        let tone_final = scene_over.is_none();
         let copyable = same_size && same_fmt && scene_over.is_none();
         let ui = ui.or_else(|| fg.clear_ui(self, copy, display))?;
         let shader_read = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
@@ -9748,7 +9751,7 @@ impl Host {
             let composed = [(&generated, &gen_back, slot(2)), (&scene, &real, slot(3))]
                 .into_iter()
                 .try_for_each(|(from, to, at)| {
-                    composer.record(
+                    composer.record_tone(
                         self,
                         at,
                         list,
@@ -9756,6 +9759,7 @@ impl Host {
                         to,
                         (display[0], display[1]),
                         full,
+                        tone_final,
                     )
                 });
             list.ResourceBarrier(&[

@@ -40,6 +40,45 @@ use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 /// Words after which a stream is handed to the translating threads.
 const CHUNK: usize = 1024;
 const THREADS: usize = 10;
+const MIN_THREADS: usize = 1;
+const MAX_THREADS: usize = 16;
+
+/// Parses `VICTORY_THIN_THREADS` (positive integer, clamped to `1..=16`;
+/// unset or invalid falls back to [`THREADS`]).
+fn parse_thin_threads(raw: &str) -> Option<usize> {
+    let n = raw.trim().parse::<usize>().ok()?;
+    if n < MIN_THREADS {
+        return None;
+    }
+    Some(n.min(MAX_THREADS))
+}
+
+fn thin_thread_limit() -> usize {
+    match std::env::var("VICTORY_THIN_THREADS").ok() {
+        Some(raw) => match parse_thin_threads(&raw) {
+            Some(n) => {
+                tracing::info!(
+                    threads = n,
+                    "list/thin: worker thread limit set by VICTORY_THIN_THREADS"
+                );
+                n
+            }
+            None => {
+                tracing::warn!(
+                    value = %raw,
+                    default = THREADS,
+                    "list/thin: ignoring invalid VICTORY_THIN_THREADS (expected integer 1..=16)"
+                );
+                THREADS
+            }
+        },
+        None => THREADS,
+    }
+}
+
+fn worker_count(parallelism: Option<usize>, limit: usize) -> usize {
+    parallelism.map_or(limit, |n| n.min(limit)).max(MIN_THREADS)
+}
 
 /// Whether list calls are only written down.
 pub(crate) fn on() -> bool {
@@ -387,7 +426,11 @@ fn back_list(kind: u32) -> This {
 }
 
 fn start() {
-    let threads = std::thread::available_parallelism().map_or(THREADS, |n| n.get().min(THREADS));
+    let limit = thin_thread_limit();
+    let threads = worker_count(
+        std::thread::available_parallelism().ok().map(|n| n.get()),
+        limit,
+    );
     // Run at normal priority (still below `victory-submit` ABOVE_NORMAL, but above
     // background `dstorage`, `page residency`, and `pipeline` workers) so critical-path
     // list translation is not preempted during heavy world streaming.
@@ -1225,5 +1268,25 @@ mod tests {
         assert_eq!(slot[1], 99);
         assert_eq!(kept[1], 2);
         assert_eq!(record(0), [0; RECORD]);
+    }
+
+    #[test]
+    fn thin_threads_parses_and_clamps() {
+        assert_eq!(parse_thin_threads("1"), Some(1));
+        assert_eq!(parse_thin_threads("4"), Some(4));
+        assert_eq!(parse_thin_threads("6"), Some(6));
+        assert_eq!(parse_thin_threads("8"), Some(8));
+        assert_eq!(parse_thin_threads(" 10 "), Some(10));
+        assert_eq!(parse_thin_threads("16"), Some(16));
+        assert_eq!(parse_thin_threads("64"), Some(16));
+        assert_eq!(parse_thin_threads("0"), None);
+        assert_eq!(parse_thin_threads("-4"), None);
+        assert_eq!(parse_thin_threads(""), None);
+        assert_eq!(parse_thin_threads("auto"), None);
+
+        assert_eq!(worker_count(Some(12), THREADS), 10);
+        assert_eq!(worker_count(Some(12), 6), 6);
+        assert_eq!(worker_count(Some(4), 6), 4);
+        assert_eq!(worker_count(None, 6), 6);
     }
 }

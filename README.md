@@ -700,6 +700,7 @@ Swap `VICTORY_BENCH=nort` for ray tracing off.
 | `VICTORY_PLACE_COMPUTE_COPY=0` | On by default: routes eligible placed-buffer copies through the compute copy shader instead of `CopyBufferRegion` to avoid transfer-queue / PFP synchronization overhead |
 | `VICTORY_BAKE_SOURCES_ONLY=0` | On by default: restricts placed-copy source tracking to active bake sources rather than scanning every placed resource |
 | `VICTORY_THIN_PRIORITY=<n>` | Optional Win32 thread priority override for `list::thin` background translation workers |
+| `VICTORY_THIN_THREADS=<1..16>` | Caps the thin command-list worker thread pool (`1` to `16`, bounded by available logical CPUs; default `10` when unset). Useful on 6-core CPUs where fewer workers reduce scheduling contention with the title's own threads |
 | `VICTORY_DSTORAGE_WORKERS=<n>` | Optional DirectStorage worker count override (`1..=64`; default `(logical / 4).clamp(2, 4)`, 4 on 16-thread CPUs) |
 | `VICTORY_DSTORAGE_PRIORITY=<n>` | Optional Win32 thread priority for DirectStorage workers (default `-2` / `THREAD_PRIORITY_LOWEST`, Wine `nice +6`) |
 | `VICTORY_LDS_BOUNDS=0` | On by default: bounds shader LDS accesses to the title's declared shared memory size (out-of-bounds reads return 0, writes and atomics are dropped), matching console hardware. Changes the shader cache key when disabled |

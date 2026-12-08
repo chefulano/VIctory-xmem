@@ -634,6 +634,10 @@ VICTORY_FRAME_INTERVAL_MS=10
 | `VICTORY_BENCH=rt`, `VICTORY_BENCH=nort` | A benchmark run with fixed settings (4K, FSR quality, `VICTORY_FRAME_INTERVAL_MS=0`, ray tracing on or off) that closes itself after `VICTORY_BENCH_MINUTES` (5); writes `bench_stats.txt`, `bench_results.txt` ([PortWatch](https://portwatch-vi.xyz/lab/#report)), `buildwatch_report.txt` and `buildwatch_benchmark.json` ([BuildWatch](https://buildwatch.online/)) under `local/benchmark/`. The `F1` menu's benchmark rows start the same run. Add `BENCH_NO_RESTART=1` to exit instead of restarting into normal play, `BENCH_PROFILE=buildwatch` for BuildWatch's 1440p FSR quality profile (`*-buildwatch/`), or `BENCH_USE_CONF=1` to keep your `run.conf` resolution/FSR/console settings (`*-conf/`, marked non-PortWatch) |
 | `VICTORY_BENCH_ROUTE=downtown` | Fixed benchmark route (`downtown` for reproducible comparisons, or experimental `drive`); see [Benchmark routes](#benchmark-routes) |
 | `VICTORY_BENCH_GROUND_WAIT=<60..300>` | Ground-streaming wait timeout in seconds before route timing starts (default `60`; use the same value in both A/B arms on cold-cache runs) |
+| `VICTORY_BENCH_HOUR=<0..23>` | Clock hour (`0` to `23`, default `12`) held by `VICTORY_BENCH_ROUTE` so benchmark runs can target reproducible day or night scenes |
+| `VICTORY_BENCH_WEATHER=<name>` | Weather type name (ASCII, default `sunny`) held by `VICTORY_BENCH_ROUTE` |
+| `VICTORY_BENCH_SETTLE_S=<0..120>` | Seconds (`0` to `120`, default `15`) to wait after the player enters the world before starting `VICTORY_BENCH_ROUTE` setup |
+| `VICTORY_BENCH_SKIP_S=<0..120>` | Initial seconds (`0` to `120`, default `30`) excluded from `VICTORY_BENCH_ROUTE` frame-rate summary figures |
 | `VICTORY_AUTO_ENTER=1` | Taps Enter past the title start screen on plain play runs too (stops automatically as soon as menus or the world draw `>= 100` calls/frame; up to 5 minutes) |
 | `VICTORY_KEYS=1` | Log game-side keyboard events as the title reads them |
 | `VICTORY_KEYS_FILE=<file>` | Diagnostics build: holds the keys the file names, to drive a running game from a shell |

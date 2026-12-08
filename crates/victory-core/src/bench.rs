@@ -12,9 +12,14 @@
 /// runs of at least twice this.
 pub const SKIPPED_SECONDS: f64 = 60.0;
 
-/// Seconds at the start of a route left out of its figures: streaming and
-/// first-use work, kept out of cross-machine comparisons.
+/// Seconds at the start of a route left out of its figures by default:
+/// streaming and first-use work, kept out of cross-machine comparisons
+/// (overrideable via `VICTORY_BENCH_SKIP_S`).
 pub const ROUTE_SKIPPED_SECONDS: f64 = 30.0;
+
+/// Default delay in seconds from the player's first appearance to route setup
+/// (overrideable via `VICTORY_BENCH_SETTLE_S`).
+pub const ROUTE_SETTLE_SECONDS: u64 = 15;
 
 /// Whether this process is a benchmark run.
 pub fn running() -> bool {
@@ -28,6 +33,66 @@ pub fn minutes() -> u64 {
         .and_then(|v| v.trim().parse().ok())
         .filter(|m| (1..=240).contains(m))
         .unwrap_or(5)
+}
+
+fn parse_route_hour(raw: &str) -> Option<i32> {
+    raw.trim()
+        .parse::<i32>()
+        .ok()
+        .filter(|h| (0..=23).contains(h))
+}
+
+/// Route hour of day (`VICTORY_BENCH_HOUR`, `0..=23`; default `12` when unset).
+pub fn route_hour() -> i32 {
+    std::env::var("VICTORY_BENCH_HOUR")
+        .ok()
+        .and_then(|v| parse_route_hour(&v))
+        .unwrap_or(12)
+}
+
+fn parse_route_weather(raw: &str) -> Option<String> {
+    let w = raw.trim().to_ascii_lowercase();
+    (!w.is_empty() && w.is_ascii()).then_some(w)
+}
+
+/// Route weather name (`VICTORY_BENCH_WEATHER`; default `"sunny"` when unset).
+pub fn route_weather() -> String {
+    std::env::var("VICTORY_BENCH_WEATHER")
+        .ok()
+        .and_then(|v| parse_route_weather(&v))
+        .unwrap_or_else(|| "sunny".to_owned())
+}
+
+fn parse_route_settle_seconds(raw: &str) -> Option<u64> {
+    raw.trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|s| (0..=120).contains(s))
+}
+
+/// Route settle delay in seconds (`VICTORY_BENCH_SETTLE_S`, `0..=120`;
+/// default [`ROUTE_SETTLE_SECONDS`] = `15` when unset).
+pub fn route_settle_seconds() -> u64 {
+    std::env::var("VICTORY_BENCH_SETTLE_S")
+        .ok()
+        .and_then(|v| parse_route_settle_seconds(&v))
+        .unwrap_or(ROUTE_SETTLE_SECONDS)
+}
+
+fn parse_route_skip_seconds(raw: &str) -> Option<f64> {
+    raw.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|s| s.is_finite() && (0.0..=120.0).contains(s))
+}
+
+/// Route initial skip in seconds (`VICTORY_BENCH_SKIP_S`, `0.0..=120.0`;
+/// default [`ROUTE_SKIPPED_SECONDS`] = `30.0` when unset).
+pub fn route_skip_seconds() -> f64 {
+    std::env::var("VICTORY_BENCH_SKIP_S")
+        .ok()
+        .and_then(|v| parse_route_skip_seconds(&v))
+        .unwrap_or(ROUTE_SKIPPED_SECONDS)
 }
 
 /// Maximum wait for route ground streaming, before timing starts.
@@ -568,5 +633,32 @@ mod tests {
     fn the_drive_starts_toward_the_first_leg() {
         assert!(heading(DRIVE_WAYPOINTS[0], DRIVE_WAYPOINTS[1]) < 0.0);
         assert_eq!(DRIVE_WAYPOINTS.len(), 2);
+    }
+
+    #[test]
+    fn route_controls_parse_defaults_and_bounds() {
+        assert_eq!(parse_route_hour("0"), Some(0));
+        assert_eq!(parse_route_hour(" 23 "), Some(23));
+        assert_eq!(parse_route_hour("-1"), None);
+        assert_eq!(parse_route_hour("24"), None);
+        assert_eq!(parse_route_hour("noon"), None);
+
+        assert_eq!(parse_route_weather(" CLEAR "), Some("clear".to_owned()));
+        assert_eq!(parse_route_weather("Rain"), Some("rain".to_owned()));
+        assert_eq!(parse_route_weather("   "), None);
+        assert_eq!(parse_route_weather("☀"), None);
+
+        assert_eq!(parse_route_settle_seconds("0"), Some(0));
+        assert_eq!(parse_route_settle_seconds("5"), Some(5));
+        assert_eq!(parse_route_settle_seconds("120"), Some(120));
+        assert_eq!(parse_route_settle_seconds("121"), None);
+        assert_eq!(parse_route_settle_seconds("-1"), None);
+
+        assert_eq!(parse_route_skip_seconds("0"), Some(0.0));
+        assert_eq!(parse_route_skip_seconds("10.5"), Some(10.5));
+        assert_eq!(parse_route_skip_seconds("120"), Some(120.0));
+        assert_eq!(parse_route_skip_seconds("120.1"), None);
+        assert_eq!(parse_route_skip_seconds("-1"), None);
+        assert_eq!(parse_route_skip_seconds("NaN"), None);
     }
 }

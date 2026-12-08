@@ -51,6 +51,7 @@ fn route_accounting(
     route: Option<Route>,
     state: RouteState,
     stopped_at: Option<f64>,
+    route_skip: f64,
 ) -> RouteAccounting {
     if route.is_none() {
         return RouteAccounting {
@@ -84,7 +85,7 @@ fn route_accounting(
             failed: false,
             invalid: false,
             status: "ran",
-            skip: bench::ROUTE_SKIPPED_SECONDS,
+            skip: route_skip,
             end: None,
         },
         RouteState::Stopped => RouteAccounting {
@@ -92,10 +93,10 @@ fn route_accounting(
             failed: false,
             invalid: false,
             status: "stopped",
-            skip: if stopped_at.is_some_and(|stopped| stopped < bench::ROUTE_SKIPPED_SECONDS) {
+            skip: if stopped_at.is_some_and(|stopped| stopped < route_skip) {
                 0.0
             } else {
-                bench::ROUTE_SKIPPED_SECONDS
+                route_skip
             },
             end: stopped_at,
         },
@@ -259,6 +260,7 @@ pub(crate) fn finish(shot: Option<ReadBack>) -> ! {
     }
     let route = bench::route();
     let state = bench::route_state();
+    let route_skip = bench::route_skip_seconds();
     with(|r| {
         if state == RouteState::Stopped
             && r.route_stopped_at.is_none()
@@ -266,7 +268,7 @@ pub(crate) fn finish(shot: Option<ReadBack>) -> ! {
         {
             r.route_stopped_at = Some(started.elapsed().as_secs_f64());
         }
-        let accounting = route_accounting(route, state, r.route_stopped_at);
+        let accounting = route_accounting(route, state, r.route_stopped_at, route_skip);
         if accounting.ran {
             let route = route.expect("checked above");
             text.push_str(&format!("route={}\n", route.name()));
@@ -409,9 +411,10 @@ mod tests {
             skip: 0.0,
             end: None,
         };
-        assert_eq!(route_accounting(None, RouteState::Pending, None), none);
+        let skip = bench::ROUTE_SKIPPED_SECONDS;
+        assert_eq!(route_accounting(None, RouteState::Pending, None, skip), none);
         assert_eq!(
-            route_accounting(Some(Route::Downtown), RouteState::Failed, None),
+            route_accounting(Some(Route::Downtown), RouteState::Failed, None, skip),
             RouteAccounting {
                 ran: false,
                 failed: true,
@@ -422,7 +425,7 @@ mod tests {
             }
         );
         assert_eq!(
-            route_accounting(Some(Route::Downtown), RouteState::FailedAfterSetup, None),
+            route_accounting(Some(Route::Downtown), RouteState::FailedAfterSetup, None, skip),
             RouteAccounting {
                 ran: false,
                 failed: true,
@@ -433,7 +436,7 @@ mod tests {
             }
         );
         assert_eq!(
-            route_accounting(Some(Route::Downtown), RouteState::Running, None),
+            route_accounting(Some(Route::Downtown), RouteState::Running, None, skip),
             RouteAccounting {
                 ran: true,
                 failed: false,
@@ -444,7 +447,7 @@ mod tests {
             }
         );
         assert_eq!(
-            route_accounting(Some(Route::Drive), RouteState::Stopped, Some(42.5)),
+            route_accounting(Some(Route::Drive), RouteState::Stopped, Some(42.5), skip),
             RouteAccounting {
                 ran: true,
                 failed: false,
@@ -455,7 +458,7 @@ mod tests {
             }
         );
         assert_eq!(
-            route_accounting(Some(Route::Drive), RouteState::Stopped, Some(10.0)),
+            route_accounting(Some(Route::Drive), RouteState::Stopped, Some(10.0), skip),
             RouteAccounting {
                 ran: true,
                 failed: false,
@@ -463,6 +466,28 @@ mod tests {
                 status: "stopped",
                 skip: 0.0,
                 end: Some(10.0),
+            }
+        );
+        assert_eq!(
+            route_accounting(Some(Route::Downtown), RouteState::Running, None, 10.0),
+            RouteAccounting {
+                ran: true,
+                failed: false,
+                invalid: false,
+                status: "ran",
+                skip: 10.0,
+                end: None,
+            }
+        );
+        assert_eq!(
+            route_accounting(Some(Route::Drive), RouteState::Stopped, Some(12.0), 10.0),
+            RouteAccounting {
+                ran: true,
+                failed: false,
+                invalid: false,
+                status: "stopped",
+                skip: 10.0,
+                end: Some(12.0),
             }
         );
     }

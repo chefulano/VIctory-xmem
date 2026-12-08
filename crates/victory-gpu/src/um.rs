@@ -333,6 +333,48 @@ const CARD_KEPT_FOR_HOST: u64 = 12 << 30;
 const CARD_FOR_TITLE_AT_LEAST: u64 = 1 << 30;
 /// What `VICTORY_TITLE_VRAM_MB` leaves the host at least, of what the CPU reaches.
 const CARD_KEPT_FOR_HOST_AT_LEAST: u64 = 4 << 30;
+/// Cards at or below this CPU-reachable VRAM size use a proportional default
+/// title room instead of subtracting [`CARD_KEPT_FOR_HOST`], which floors
+/// 8-12 GiB cards at 1 GiB and blocks both static and demand VRAM promotion.
+/// Cards above 14 GiB (16, 20, 24 GiB) keep the exact `reached - 12 GiB` rule.
+const CARD_PROPORTIONAL_CEIL: u64 = 14 << 30;
+/// Exact `5 / 16` (`0.3125`) proportional share (~2,560 MiB on an 8 GiB card).
+const CARD_PROPORTIONAL_NUM: u64 = 5;
+const CARD_PROPORTIONAL_DEN: u64 = 16;
+
+/// Card VRAM room reserved for title memory given CPU-reachable device-local
+/// VRAM `reached` and an optional `VICTORY_TITLE_VRAM_MB` override.
+fn title_vram_room(reached: u64, asked_mb: Option<u64>) -> u64 {
+    let max_room = reached.saturating_sub(CARD_KEPT_FOR_HOST_AT_LEAST);
+    match asked_mb {
+        Some(mb) => mb
+            .saturating_mul(1 << 20)
+            .min(max_room)
+            .max(CARD_FOR_TITLE_AT_LEAST),
+        None if reached <= CARD_PROPORTIONAL_CEIL => (reached.saturating_mul(CARD_PROPORTIONAL_NUM)
+            / CARD_PROPORTIONAL_DEN)
+            .min(max_room)
+            .max(CARD_FOR_TITLE_AT_LEAST),
+        None => reached
+            .saturating_sub(CARD_KEPT_FOR_HOST)
+            .max(CARD_FOR_TITLE_AT_LEAST),
+    }
+}
+
+/// Headroom kept free below `room` before static write-combined pools pin
+/// contiguous VRAM. Equals [`STATIC_CARD_HEADROOM`] (2 GiB) whenever
+/// `room >= 4 GiB` (all >=16 GiB cards); scales as `room / 2` on smaller rooms.
+fn static_card_headroom(room: u64) -> u64 {
+    (room / 2).min(STATIC_CARD_HEADROOM)
+}
+
+/// Whether pinning a static write-combined pool of `bytes` fits within `room`
+/// while preserving [`static_card_headroom`].
+fn static_card_fits(live: u64, bytes: u64, room: u64) -> bool {
+    live.saturating_add(bytes)
+        .saturating_add(static_card_headroom(room))
+        <= room
+}
 
 const PAGES: usize = 1 << 21;
 static COVER: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 64];
@@ -606,28 +648,26 @@ fn card_memory(memory: &MemoryProperties) -> Option<(u32, u64)> {
         );
         return None;
     }
-    // The formula gives a 20 GB card 8 GiB for the title;
-    // `VICTORY_TITLE_VRAM_MB` names the room instead (read once: `load`).
-    let room = match std::env::var("VICTORY_TITLE_VRAM_MB")
+    // The formula gives a 20 GB card 8 GiB for the title, and scales
+    // proportionally (`5 / 16`) on <=14 GiB cards so 8-12 GiB cards are not
+    // floored at 1 GiB; `VICTORY_TITLE_VRAM_MB` names the room instead (read once: `load`).
+    let asked_mb = std::env::var("VICTORY_TITLE_VRAM_MB")
         .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-    {
-        Some(mb) => {
-            let room = mb
-                .saturating_mul(1 << 20)
-                .min(reached.saturating_sub(CARD_KEPT_FOR_HOST_AT_LEAST))
-                .max(CARD_FOR_TITLE_AT_LEAST);
-            tracing::info!(
-                asked_mb = mb,
-                card_mb_for_title = room >> 20,
-                "unified memory: the card's room for title memory set by VICTORY_TITLE_VRAM_MB"
-            );
-            room
-        }
-        None => reached
-            .saturating_sub(CARD_KEPT_FOR_HOST)
-            .max(CARD_FOR_TITLE_AT_LEAST),
-    };
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    let room = title_vram_room(reached, asked_mb);
+    if let Some(mb) = asked_mb {
+        tracing::info!(
+            asked_mb = mb,
+            card_mb_for_title = room >> 20,
+            "unified memory: the card's room for title memory set by VICTORY_TITLE_VRAM_MB"
+        );
+    } else if reached <= CARD_PROPORTIONAL_CEIL {
+        tracing::info!(
+            reached_mb = reached >> 20,
+            card_mb_for_title = room >> 20,
+            "unified memory: the card's room for title memory scaled proportionally for <=14 GiB card"
+        );
+    }
     Some((kind as u32, room))
 }
 
@@ -1073,11 +1113,7 @@ impl Um {
         let Some((_, room)) = self.vram else {
             return false;
         };
-        LIVE_VRAM
-            .load(Ordering::Relaxed)
-            .saturating_add(bytes)
-            .saturating_add(STATIC_CARD_HEADROOM)
-            <= room
+        static_card_fits(LIVE_VRAM.load(Ordering::Relaxed), bytes, room)
     }
 
     fn card_room(&self, bytes: u64) -> bool {
@@ -2888,5 +2924,42 @@ mod tests {
         assert_eq!(lazy::unbind(at2, 2 * K64), Some(true));
         pool_gone(id2);
         assert!(!window_on_card(win2, K64));
+    }
+
+    #[test]
+    fn title_vram_room_keeps_large_cards_identical() {
+        const GIB: u64 = 1 << 30;
+        // 16, 20 (RX 7900 XT), and 24 GiB cards keep the exact `reached - 12 GiB` rule.
+        assert_eq!(title_vram_room(16 * GIB, None), 4 * GIB);
+        assert_eq!(title_vram_room(20 * GIB, None), 8 * GIB);
+        assert_eq!(title_vram_room(24 * GIB, None), 12 * GIB);
+        assert_eq!(static_card_headroom(4 * GIB), STATIC_CARD_HEADROOM);
+        assert_eq!(static_card_headroom(8 * GIB), STATIC_CARD_HEADROOM);
+        assert_eq!(static_card_headroom(12 * GIB), STATIC_CARD_HEADROOM);
+        // Explicit override on a 20 GiB card remains unchanged.
+        assert_eq!(title_vram_room(20 * GIB, Some(10_240)), 10 * GIB);
+        assert_eq!(title_vram_room(20 * GIB, Some(20_000)), 16 * GIB);
+        assert_eq!(title_vram_room(20 * GIB, Some(512)), GIB);
+    }
+
+    #[test]
+    fn title_vram_room_scales_proportionally_for_8gb_card() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        // RX 7600M XT reachable BAR is 8,176 MiB; exact 8 GiB is 8,192 MiB.
+        let room_7600m = title_vram_room(8_176 * MIB, None);
+        assert_eq!(room_7600m, 2_555 * MIB);
+        assert_eq!(title_vram_room(8 * GIB, None), 2_560 * MIB);
+        assert_eq!(title_vram_room(12 * GIB, None), 3_840 * MIB);
+        // Bounded to [1 GiB, reached - 4 GiB].
+        assert_eq!(title_vram_room(4 * GIB, None), GIB);
+        // VICTORY_TITLE_VRAM_MB override still clamps to [1 GiB, reached - 4 GiB].
+        assert_eq!(title_vram_room(8_176 * MIB, Some(2_048)), 2_048 * MIB);
+        assert_eq!(title_vram_room(8_176 * MIB, Some(6_000)), 4_080 * MIB);
+        assert_eq!(title_vram_room(8_176 * MIB, Some(256)), GIB);
+        // Static headroom on 8 GB lets 5w (710 MiB) fit above 501 MiB live while
+        // keeping 1w (2,199 MiB) out of monolithic static VRAM.
+        assert!(static_card_fits(501 * MIB, 710 * MIB, room_7600m));
+        assert!(!static_card_fits(501 * MIB, 2_199 * MIB, room_7600m));
     }
 }

@@ -13,8 +13,24 @@ pub(super) const CHUNK_2M: usize = 2 << 20;
 /// write-combined allocations (< 4 MiB) stay monolithic VRAM.
 pub(super) const MIN_POOL_BYTES: u64 = 4 << 20;
 
-/// VRAM headroom reserved below `card_room` for dynamic paged pools (`7`+`15`).
+/// VRAM headroom reserved below `card_room` for dynamic paged pools (`7`+`15`)
+/// on >=16 GiB cards (`room >= 4 GiB`).
 const DEMAND_HEADROOM: u64 = 1 << 30;
+
+/// Effective demand-promotion headroom below `room`. Identical to
+/// [`DEMAND_HEADROOM`] (1 GiB) whenever `room >= 4 GiB` (all >=16 GiB cards);
+/// scales as `room / 4` on smaller rooms so 8-12 GiB cards keep ~1.0-1.4 GiB
+/// usable promotion space above baseline live VRAM without risking overflow.
+pub(super) fn demand_headroom(room: u64) -> u64 {
+    (room / 4).min(DEMAND_HEADROOM)
+}
+
+fn chunk_fits(live: u64, planned_bytes: u64, bytes: u64, room: u64) -> bool {
+    live.saturating_add(planned_bytes)
+        .saturating_add(bytes)
+        .saturating_add(demand_headroom(room))
+        <= room
+}
 
 /// Maximum bytes / chunks promoted in one CP DMA submit batch (`16 MiB`, or
 /// up to `64` 64 KiB chunks = `4 MiB` for `5w`).
@@ -459,9 +475,7 @@ fn promote_pass() -> bool {
                 }
                 let bytes = pool.chunk_bytes(c);
                 let live = LIVE_VRAM.load(Ordering::Relaxed);
-                if live.saturating_add(planned_bytes).saturating_add(bytes).saturating_add(DEMAND_HEADROOM)
-                    > room
-                {
+                if !chunk_fits(live, planned_bytes, bytes, room) {
                     any_deferred = true;
                     continue;
                 }
@@ -634,4 +648,32 @@ pub(super) fn line() -> Option<String> {
         DEFERRED_HOLD.load(Ordering::Relaxed),
         FAILED_MOVES.load(Ordering::Relaxed),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn demand_headroom_keeps_large_cards_unchanged_and_enables_8gb() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        // >=16 GiB cards (room >= 4 GiB) stay bit-for-bit identical at 1 GiB.
+        assert_eq!(demand_headroom(4 * GIB), DEMAND_HEADROOM);
+        assert_eq!(demand_headroom(8 * GIB), DEMAND_HEADROOM);
+        assert_eq!(demand_headroom(12 * GIB), DEMAND_HEADROOM);
+        assert!(chunk_fits(501 * MIB, 0, CHUNK_2M as u64, 8 * GIB));
+
+        // 8 GB card (8,176 MiB reachable -> 2,555 MiB room) gets ~638 MiB
+        // headroom, leaving ~1.38 GiB usable above 501 MiB baseline live VRAM
+        // (and ~1.01 GiB even alongside 384 MiB of static geometry).
+        let room_8gb = title_vram_room(8_176 * MIB, None);
+        let headroom = demand_headroom(room_8gb);
+        let usable_above_501 = room_8gb.saturating_sub(headroom).saturating_sub(501 * MIB);
+        assert!(usable_above_501 >= GIB, "usable={usable_above_501}");
+        assert!(usable_above_501 <= 1_536 * MIB, "usable={usable_above_501}");
+        assert!(chunk_fits(501 * MIB, 0, CHUNK_2M as u64, room_8gb));
+        assert!(chunk_fits(501 * MIB, GIB, CHUNK_2M as u64, room_8gb));
+        assert!(!chunk_fits(501 * MIB, 1_536 * MIB, CHUNK_2M as u64, room_8gb));
+    }
 }

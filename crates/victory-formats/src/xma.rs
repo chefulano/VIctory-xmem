@@ -468,7 +468,37 @@ fn log2(v: usize) -> u32 {
 ///
 /// The rotations come from [`Rotations`], built once per subframe size, so
 /// a subframe costs no sines or cosines and no allocation.
+/// Opt-in `f32` AVX2/FMA XMA2 IMDCT (`VICTORY_XMA_F32=1`, default OFF).
+fn xma_f32_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_XMA_F32").ok().is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        });
+        if on {
+            #[cfg(target_arch = "x86_64")]
+            let simd = std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma");
+            #[cfg(not(target_arch = "x86_64"))]
+            let simd = false;
+            eprintln!("victory_formats::xma: VICTORY_XMA_F32=1 active (avx2_fma={simd})");
+        }
+        on
+    })
+}
+
 fn imdct_half(input: &[f32], out: &mut [f32], scale: f32) {
+    if xma_f32_on() {
+        imdct_half_f32(input, out, scale);
+    } else {
+        imdct_half_f64(input, out, scale);
+    }
+}
+
+fn imdct_half_f64(input: &[f32], out: &mut [f32], scale: f32) {
     let n = input.len();
     let m = n / 2;
     let built;
@@ -510,6 +540,51 @@ fn imdct_half(input: &[f32], out: &mut [f32], scale: f32) {
     }
 }
 
+/// Opt-in `f32` AVX2/FMA half-length inverse MDCT.
+fn imdct_half_f32(input: &[f32], out: &mut [f32], scale: f32) {
+    let n = input.len();
+    let m = n / 2;
+    if m == 0 {
+        return;
+    }
+    let built;
+    let rotations = match rotations().get(log2(n).wrapping_sub(7) as usize) {
+        Some(r) if r.pre_re_f32.len() == m => r,
+        _ => {
+            built = Rotations::new(n);
+            &built
+        }
+    };
+    let mut stack = [0f32; FRAME_SAMPLES];
+    let mut heap = Vec::new();
+    let (re, im) = if m <= stack.len() / 2 {
+        stack.split_at_mut(m)
+    } else {
+        heap.resize(2 * m, 0f32);
+        heap.split_at_mut(m)
+    };
+    let im = &mut im[..m];
+    let pre = rotations
+        .pre_re_f32
+        .iter()
+        .zip(&rotations.pre_im_f32)
+        .zip(&rotations.reversed);
+    for (k, ((&c, &s), &to)) in pre.enumerate() {
+        let a = input[2 * k];
+        let b = input[n - 1 - 2 * k];
+        re[to as usize] = a.mul_add(c, -(b * s));
+        im[to as usize] = a.mul_add(s, b * c);
+    }
+    rotations.butterflies_f32(re, im);
+    let post = rotations.post_re_f32.iter().zip(&rotations.post_im_f32);
+    for (k, ((&re, &im), (&c, &s))) in re.iter().zip(im.iter()).zip(post).enumerate() {
+        let wr = re.mul_add(c, -(im * s));
+        let wi = re.mul_add(s, im * c);
+        out[n - 1 - 2 * k] = wr * scale;
+        out[2 * k] = -wi * scale;
+    }
+}
+
 /// Everything [`imdct_half`] needs for one size `n` that does not depend on
 /// the coefficients: the pre-rotation `exp(-iπk/n)` and post-rotation
 /// `exp(-iπ(4k+1)/4n)` of each of the n/2 FFT points, the FFT's bit-reversed
@@ -521,24 +596,30 @@ struct Rotations {
     pre_im: Vec<f64>,
     post_re: Vec<f64>,
     post_im: Vec<f64>,
+    pre_re_f32: Vec<f32>,
+    pre_im_f32: Vec<f32>,
+    post_re_f32: Vec<f32>,
+    post_im_f32: Vec<f32>,
     /// Where the bit-reversal permutation puts each point.
     reversed: Vec<u16>,
     /// The butterfly rotations of every stage, the stage of length `len`
     /// starting at `len / 2 - 1`.
     twiddle_re: Vec<f64>,
     twiddle_im: Vec<f64>,
+    twiddle_re_f32: Vec<f32>,
+    twiddle_im_f32: Vec<f32>,
 }
 
 impl Rotations {
     fn new(n: usize) -> Rotations {
         let m = n / 2;
-        let (pre_re, pre_im) = (0..m)
+        let (pre_re, pre_im): (Vec<f64>, Vec<f64>) = (0..m)
             .map(|k| {
                 let (s, c) = (-std::f64::consts::PI * k as f64 / n as f64).sin_cos();
                 (c, s)
             })
             .unzip();
-        let (post_re, post_im) = (0..m)
+        let (post_re, post_im): (Vec<f64>, Vec<f64>) = (0..m)
             .map(|k| {
                 let (s, c) =
                     (-std::f64::consts::PI * (4 * k + 1) as f64 / (4 * n) as f64).sin_cos();
@@ -572,14 +653,26 @@ impl Rotations {
             }
             len <<= 1;
         }
+        let pre_re_f32 = pre_re.iter().map(|&v| v as f32).collect();
+        let pre_im_f32 = pre_im.iter().map(|&v| v as f32).collect();
+        let post_re_f32 = post_re.iter().map(|&v| v as f32).collect();
+        let post_im_f32 = post_im.iter().map(|&v| v as f32).collect();
+        let twiddle_re_f32 = twiddle_re.iter().map(|&v| v as f32).collect();
+        let twiddle_im_f32 = twiddle_im.iter().map(|&v| v as f32).collect();
         Rotations {
             pre_re,
             pre_im,
             post_re,
             post_im,
+            pre_re_f32,
+            pre_im_f32,
+            post_re_f32,
+            post_im_f32,
             reversed,
             twiddle_re,
             twiddle_im,
+            twiddle_re_f32,
+            twiddle_im_f32,
         }
     }
 
@@ -602,6 +695,134 @@ impl Rotations {
             }
             len <<= 1;
         }
+    }
+
+    /// Radix-2 forward DFT butterfly stages in `f32` with AVX2+FMA fast path.
+    fn butterflies_f32(&self, re: &mut [f32], im: &mut [f32]) {
+        let m = re.len().min(im.len());
+        if m < 2 {
+            return;
+        }
+        // Stage len=2 (half=1): w = (1, 0), zero multiplies.
+        for (rc, ic) in re[..m].chunks_exact_mut(2).zip(im[..m].chunks_exact_mut(2)) {
+            let (ar, br) = (rc[0], rc[1]);
+            let (ai, bi) = (ic[0], ic[1]);
+            rc[0] = ar + br;
+            rc[1] = ar - br;
+            ic[0] = ai + bi;
+            ic[1] = ai - bi;
+        }
+        if m < 4 {
+            return;
+        }
+        // Stage len=4 (half=2): w0 = (1, 0), w1 = (0, -1), zero multiplies.
+        for (rc, ic) in re[..m].chunks_exact_mut(4).zip(im[..m].chunks_exact_mut(4)) {
+            let (a0r, a1r, b0r, b1r) = (rc[0], rc[1], rc[2], rc[3]);
+            let (a0i, a1i, b0i, b1i) = (ic[0], ic[1], ic[2], ic[3]);
+            rc[0] = a0r + b0r;
+            rc[2] = a0r - b0r;
+            ic[0] = a0i + b0i;
+            ic[2] = a0i - b0i;
+            // b1 * (0 - i) = (b1i, -b1r)
+            rc[1] = a1r + b1i;
+            rc[3] = a1r - b1i;
+            ic[1] = a1i - b1r;
+            ic[3] = a1i + b1r;
+        }
+        let mut len = 8;
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2_fma = std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma");
+        while len <= m {
+            let half = len / 2;
+            let wr = &self.twiddle_re_f32[half - 1..][..half];
+            let wi = &self.twiddle_im_f32[half - 1..][..half];
+            let blocks = re[..m]
+                .chunks_exact_mut(len)
+                .zip(im[..m].chunks_exact_mut(len));
+            #[cfg(target_arch = "x86_64")]
+            if use_avx2_fma && half >= 8 {
+                for (re_blk, im_blk) in blocks {
+                    let (are, bre) = re_blk.split_at_mut(half);
+                    let (aim, bim) = im_blk.split_at_mut(half);
+                    // SAFETY: AVX2+FMA checked above; all 6 slices have length `half` (multiple of 8).
+                    unsafe { butterfly_block_f32_avx2(are, aim, bre, bim, wr, wi) };
+                }
+                len <<= 1;
+                continue;
+            }
+            for (re_blk, im_blk) in blocks {
+                let (are, bre) = re_blk.split_at_mut(half);
+                let (aim, bim) = im_blk.split_at_mut(half);
+                butterfly_block_f32_scalar(are, aim, bre, bim, wr, wi);
+            }
+            len <<= 1;
+        }
+    }
+}
+
+#[inline(always)]
+fn butterfly_block_f32_scalar(
+    are: &mut [f32],
+    aim: &mut [f32],
+    bre: &mut [f32],
+    bim: &mut [f32],
+    wr: &[f32],
+    wi: &[f32],
+) {
+    let lanes = are
+        .iter_mut()
+        .zip(aim)
+        .zip(bre.iter_mut().zip(bim))
+        .zip(wr.iter().zip(wi));
+    for (((ar, ai), (br, bi)), (&cr, &ci)) in lanes {
+        let tr = (*br).mul_add(cr, -(*bi * ci));
+        let ti = (*br).mul_add(ci, *bi * cr);
+        (*br, *bi) = (*ar - tr, *ai - ti);
+        (*ar, *ai) = (*ar + tr, *ai + ti);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn butterfly_block_f32_avx2(
+    are: &mut [f32],
+    aim: &mut [f32],
+    bre: &mut [f32],
+    bim: &mut [f32],
+    wr: &[f32],
+    wi: &[f32],
+) {
+    use std::arch::x86_64::*;
+    let len = are.len().min(aim.len()).min(bre.len()).min(bim.len()).min(wr.len()).min(wi.len());
+    let mut k = 0usize;
+    unsafe {
+        while k + 8 <= len {
+            let ar = _mm256_loadu_ps(are.as_ptr().add(k));
+            let ai = _mm256_loadu_ps(aim.as_ptr().add(k));
+            let br = _mm256_loadu_ps(bre.as_ptr().add(k));
+            let bi = _mm256_loadu_ps(bim.as_ptr().add(k));
+            let cr = _mm256_loadu_ps(wr.as_ptr().add(k));
+            let ci = _mm256_loadu_ps(wi.as_ptr().add(k));
+            // tr = br * cr - bi * ci; ti = br * ci + bi * cr
+            let tr = _mm256_fmsub_ps(br, cr, _mm256_mul_ps(bi, ci));
+            let ti = _mm256_fmadd_ps(br, ci, _mm256_mul_ps(bi, cr));
+            _mm256_storeu_ps(bre.as_mut_ptr().add(k), _mm256_sub_ps(ar, tr));
+            _mm256_storeu_ps(bim.as_mut_ptr().add(k), _mm256_sub_ps(ai, ti));
+            _mm256_storeu_ps(are.as_mut_ptr().add(k), _mm256_add_ps(ar, tr));
+            _mm256_storeu_ps(aim.as_mut_ptr().add(k), _mm256_add_ps(ai, ti));
+            k += 8;
+        }
+    }
+    if k < len {
+        butterfly_block_f32_scalar(
+            &mut are[k..len],
+            &mut aim[k..len],
+            &mut bre[k..len],
+            &mut bim[k..len],
+            &wr[k..len],
+            &wi[k..len],
+        );
     }
 }
 
@@ -2911,5 +3132,41 @@ mod tests {
         };
         assert_eq!(sub_empty.read(&mut bits), 0);
         assert!(bits.overread());
+    }
+
+    /// Verify `f32` AVX2/FMA IMDCT matches `f64` reference within <= 1 LSB (16-bit PCM)
+    /// across all XMA2 subframe sizes (128, 256, 512).
+    #[test]
+    fn xma_f32_imdct_matches_f64_within_1_lsb() {
+        for n in [128usize, 256, 512] {
+            let scale = 2.0 / n as f32;
+            let mut rng = 0x9E37_79B9_7F4A_7C15u64 ^ (n as u64);
+            let mut next_f32 = || -> f32 {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                let u = ((rng >> 40) as f32) / ((1u32 << 24) as f32);
+                (u * 2.0 - 1.0) * 16.0
+            };
+            let mut ref_out = vec![0f32; n];
+            let mut f32_out = vec![0f32; n];
+            let mut worst_lsb = 0i32;
+            for trial in 0..64 {
+                let input: Vec<f32> = match trial {
+                    0 => (0..n).map(|k| if k == 0 { 100.0 } else { 0.0 }).collect(),
+                    1 => (0..n).map(|k| if k == 3 { 80.0 } else if k == 11 { -45.0 } else { 0.0 }).collect(),
+                    _ => (0..n).map(|k| next_f32() / (1.0 + (k as f32) * 0.08)).collect(),
+                };
+                imdct_half_f64(&input, &mut ref_out, scale);
+                imdct_half_f32(&input, &mut f32_out, scale);
+                let peak = ref_out.iter().fold(0.0f32, |m, &v| m.max(v.abs())).max(1e-6);
+                for (&a, &b) in ref_out.iter().zip(&f32_out) {
+                    let pcm_a = ((a / peak).clamp(-1.0, 1.0) * 32767.0).round() as i32;
+                    let pcm_b = ((b / peak).clamp(-1.0, 1.0) * 32767.0).round() as i32;
+                    worst_lsb = worst_lsb.max((pcm_a - pcm_b).abs());
+                }
+            }
+            assert!(worst_lsb <= 1, "XMA2 f32 IMDCT exceeded 1 LSB PCM for n={n}: worst_lsb={worst_lsb}");
+        }
     }
 }

@@ -422,6 +422,42 @@ pub fn warm_catalog(dir: &Path) -> (Vec<String>, HashSet<usize>) {
     (keys, revised)
 }
 
+/// Catalog indices of compute pipelines (`graphics == 0`) in `known-pipelines.bin`.
+pub fn compute_indices(dir: &Path) -> HashSet<usize> {
+    let mut compute = HashSet::new();
+    walk_pipelines(dir, |n, entry| {
+        if let Some(&count) = entry.get(16) {
+            let at = 17 + usize::from(count) * 33;
+            if entry.get(at) == Some(&0) {
+                compute.insert(n);
+            }
+        }
+    });
+    compute
+}
+
+/// Unique 32-byte shader container hashes referenced by `pipeline_indices`.
+pub fn pipeline_shader_hashes(dir: &Path, pipeline_indices: &[usize]) -> HashSet<[u8; 32]> {
+    let wanted: HashSet<usize> = pipeline_indices.iter().copied().collect();
+    let mut shaders = HashSet::new();
+    if wanted.is_empty() {
+        return shaders;
+    }
+    walk_pipelines(dir, |n, entry| {
+        if !wanted.contains(&n) {
+            return;
+        }
+        if let Some((&count, tail)) = entry.get(16..).and_then(|tail| tail.split_first()) {
+            for shader in tail.chunks_exact(33).take(usize::from(count)) {
+                let mut hash = [0u8; 32];
+                hash.copy_from_slice(&shader[1..]);
+                shaders.insert(hash);
+            }
+        }
+    });
+    shaders
+}
+
 pub fn artifacts(dir: &Path) -> HashSet<String> {
     super::prepared::inventory(dir)
 }
@@ -591,23 +627,62 @@ fn repair_workers_from(jobs: Option<usize>, env_jobs: Option<&str>, cpus: usize)
     }
 }
 
-pub fn repair_shaders(dir: &Path, jobs: Option<usize>) -> std::io::Result<()> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    let build = crate::shader_cache::translation();
-    let data = std::fs::read(dir.join(SHADERS))?;
+fn collect_shader_ranges<'a>(
+    data: &'a [u8],
+    wanted: Option<&HashSet<[u8; 32]>>,
+) -> std::io::Result<Vec<&'a [u8]>> {
     let mut ranges = Vec::new();
     let mut pos = 0usize;
     while pos < data.len() {
         let header = data
             .get(pos..pos + 37)
             .ok_or_else(|| std::io::Error::other("incomplete shader catalogue header"))?;
+        let mut hash = [0u8; 32];
+        hash.copy_from_slice(&header[1..33]);
         let n = u32::from_le_bytes(header[33..].try_into().unwrap()) as usize;
         pos += 37;
         let bytes = data
             .get(pos..pos + n)
             .ok_or_else(|| std::io::Error::other("incomplete shader catalogue record"))?;
-        ranges.push(bytes);
+        if wanted.is_none_or(|set| set.contains(&hash)) {
+            ranges.push(bytes);
+        }
         pos += n;
+    }
+    Ok(ranges)
+}
+
+pub fn repair_shaders(dir: &Path, jobs: Option<usize>) -> std::io::Result<()> {
+    repair_shaders_filtered(dir, None, jobs)
+}
+
+/// Repairs only the unique shader hashes referenced by `pipeline_indices`.
+pub fn repair_shaders_for(
+    dir: &Path,
+    pipeline_indices: &[usize],
+    jobs: Option<usize>,
+) -> std::io::Result<()> {
+    if pipeline_indices.is_empty() {
+        return Ok(());
+    }
+    let wanted = pipeline_shader_hashes(dir, pipeline_indices);
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    repair_shaders_filtered(dir, Some(&wanted), jobs)
+}
+
+fn repair_shaders_filtered(
+    dir: &Path,
+    wanted: Option<&HashSet<[u8; 32]>>,
+    jobs: Option<usize>,
+) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let build = crate::shader_cache::translation();
+    let data = std::fs::read(dir.join(SHADERS))?;
+    let ranges = collect_shader_ranges(&data, wanted)?;
+    if ranges.is_empty() {
+        return Ok(());
     }
     let next = AtomicUsize::new(0);
     let repaired = AtomicUsize::new(0);
@@ -1067,5 +1142,65 @@ mod tests {
         assert_eq!(repair_workers_from(None, None, 16), 16);
         assert_eq!(repair_workers_from(None, None, 32), 16);
         assert_eq!(repair_workers_from(None, None, 0), 1);
+    }
+
+    #[test]
+    fn compute_indices_and_route_scoped_shader_ranges() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+
+        let h_vs = [0x11u8; 32];
+        let h_ps = [0x22u8; 32];
+        let h_cs = [0x33u8; 32];
+        let h_unused = [0x44u8; 32];
+
+        // Write 2 pipeline entries: #0 graphics (h_vs + h_ps), #1 compute (h_cs).
+        let mut pbytes = Vec::new();
+        let push_pipe = |out: &mut Vec<u8>, id: [u8; 16], shaders: &[(u8, [u8; 32])], gfx: bool| {
+            let mut e = Vec::new();
+            e.extend_from_slice(&id);
+            e.push(shaders.len() as u8);
+            for (st, h) in shaders {
+                e.push(*st);
+                e.extend_from_slice(h);
+            }
+            e.push(u8::from(gfx));
+            if gfx {
+                GraphicsState::default().put(&mut e);
+            }
+            out.extend_from_slice(&(e.len() as u32).to_le_bytes());
+            out.extend_from_slice(&e);
+        };
+        push_pipe(&mut pbytes, [0xAA; 16], &[(0, h_vs), (1, h_ps)], true);
+        push_pipe(&mut pbytes, [0xBB; 16], &[(5, h_cs)], false);
+        std::fs::write(dir.join(PIPELINES), &pbytes).unwrap();
+
+        let comp = compute_indices(dir);
+        assert_eq!(comp, HashSet::from([1usize]));
+
+        let cs_hashes = pipeline_shader_hashes(dir, &[1]);
+        assert_eq!(cs_hashes, HashSet::from([h_cs]));
+
+        let gfx_hashes = pipeline_shader_hashes(dir, &[0]);
+        assert_eq!(gfx_hashes, HashSet::from([h_vs, h_ps]));
+
+        let mut sbytes = Vec::new();
+        for (stage, hash, payload) in [
+            (0u8, h_vs, b"vs-body".as_slice()),
+            (1u8, h_ps, b"ps-body".as_slice()),
+            (5u8, h_cs, b"cs-body".as_slice()),
+            (1u8, h_unused, b"unused".as_slice()),
+        ] {
+            sbytes.push(stage);
+            sbytes.extend_from_slice(&hash);
+            sbytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            sbytes.extend_from_slice(payload);
+        }
+
+        let all_ranges = collect_shader_ranges(&sbytes, None).unwrap();
+        assert_eq!(all_ranges.len(), 4);
+
+        let scoped = collect_shader_ranges(&sbytes, Some(&cs_hashes)).unwrap();
+        assert_eq!(scoped, vec![b"cs-body".as_slice()]);
     }
 }

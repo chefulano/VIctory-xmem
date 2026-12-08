@@ -404,6 +404,9 @@ pub fn run(
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::detail::apply_asked(image.base(), size) };
+        // Opt-in RAGE 9 native 0x6F8 graphics settings hook (+0x1D7_0C40; VICTORY_RAGE_SETTINGS).
+        // SAFETY: as above.
+        unsafe { victory_loader::rage_settings::apply_asked(image.base(), size) };
     }
     // The title's pad effects on a DualSense or DualShock 4
     // (VICTORY_DUALSENSE, VICTORY_DUALSHOCK) and their log

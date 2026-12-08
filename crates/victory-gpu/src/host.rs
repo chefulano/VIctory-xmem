@@ -8450,6 +8450,8 @@ struct Meter {
     /// 5 s, are per frame of.
     five_frames: u64,
     drawn: u64,
+    last_frame_drawn: u64,
+    world_started: bool,
     logged: crate::clock::Instant,
     /// When the frame before was counted, and the lengths of the frames
     /// since the last frame-rate line.
@@ -8462,12 +8464,15 @@ struct Meter {
 impl Meter {
     fn new() -> Self {
         let now = crate::clock::Instant::now();
+        let drawn = crate::draw::drawn();
         Meter {
             last_present: windows::Win32::Foundation::S_OK,
             since: now,
             frames: 0,
             five_frames: 0,
-            drawn: crate::draw::drawn(),
+            drawn,
+            last_frame_drawn: drawn,
+            world_started: false,
             logged: now,
             last_frame: now,
             lengths: FrameLengths::default(),
@@ -8507,6 +8512,18 @@ impl Meter {
         self.lengths
             .count(now.duration_since(self.last_frame).as_micros() as u64);
         self.last_frame = now;
+        let now_drawn = crate::draw::drawn();
+        let frame_draws = now_drawn.saturating_sub(self.last_frame_drawn);
+        self.last_frame_drawn = now_drawn;
+        if !self.world_started && frame_draws >= 500 {
+            static WORLD_STARTED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            self.world_started = true;
+            if !WORLD_STARTED.swap(true, Ordering::Relaxed) {
+                tracing::info!("benchmark: world_start draws={}", frame_draws);
+                crate::bench::mark_world_start();
+            }
+        }
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
             return;

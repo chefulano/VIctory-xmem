@@ -30,6 +30,23 @@ pub fn minutes() -> u64 {
         .unwrap_or(5)
 }
 
+fn parse_world_seconds(raw: &str) -> Option<u64> {
+    raw.trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|s| (15..=14_400).contains(s))
+}
+
+/// Optional world-anchored duration in seconds (`VICTORY_BENCH_WORLD_SECONDS`,
+/// `15..=14_400`). When set, the countdown starts on the first world frame
+/// (`draws >= 500`) — or at route start when `VICTORY_BENCH_ROUTE` is active —
+/// and non-route summaries cover strictly world frames.
+pub fn world_seconds() -> Option<u64> {
+    std::env::var("VICTORY_BENCH_WORLD_SECONDS")
+        .ok()
+        .and_then(|v| parse_world_seconds(&v))
+}
+
 /// Maximum wait for route ground streaming, before timing starts.
 pub fn route_ground_wait_seconds() -> u64 {
     static WAIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -256,6 +273,7 @@ pub fn downtown_height(ground: Option<f32>) -> f32 {
 #[derive(Default)]
 pub struct Recorder {
     frames: Vec<f64>,
+    world_start_idx: Option<usize>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -331,6 +349,36 @@ impl Recorder {
         if seconds > 0.0 {
             self.frames.push(seconds);
         }
+    }
+
+    /// Marks the boundary between menu/loading frames and world frames (first
+    /// frame with `draws >= 500`). Subsequent calls are ignored.
+    pub fn mark_world_start(&mut self) {
+        self.world_start_idx.get_or_insert(self.frames.len());
+    }
+
+    /// Initial world-load skip used by [`Self::summary_world`]: `15.0` s, or
+    /// `10.0` s for short (`<= 45` s) world-anchored runs.
+    pub fn world_skip_seconds(world_secs: u64) -> f64 {
+        if world_secs <= 45 { 10.0 } else { 15.0 }
+    }
+
+    /// World-anchored summary: restricts strictly to frames recorded after
+    /// [`Self::mark_world_start`] and skips [`Self::world_skip_seconds`].
+    pub fn summary_world(&self, world_secs: u64) -> Option<Summary> {
+        let start = self.world_start_idx?;
+        let world_frames = &self.frames[start..];
+        let skip = Self::world_skip_seconds(world_secs);
+        let mut at = 0.0;
+        let frames: Vec<f64> = world_frames
+            .iter()
+            .copied()
+            .filter(|dt| {
+                at += dt;
+                at > skip
+            })
+            .collect();
+        Self::summarize(&frames)
     }
 
     /// Seconds left out by [`Self::summary`] for this recording.
@@ -568,5 +616,43 @@ mod tests {
     fn the_drive_starts_toward_the_first_leg() {
         assert!(heading(DRIVE_WAYPOINTS[0], DRIVE_WAYPOINTS[1]) < 0.0);
         assert_eq!(DRIVE_WAYPOINTS.len(), 2);
+    }
+
+    #[test]
+    fn world_seconds_parses_bounds() {
+        assert_eq!(parse_world_seconds("14"), None);
+        assert_eq!(parse_world_seconds("15"), Some(15));
+        assert_eq!(parse_world_seconds(" 120 "), Some(120));
+        assert_eq!(parse_world_seconds("14400"), Some(14_400));
+        assert_eq!(parse_world_seconds("14401"), None);
+        assert_eq!(parse_world_seconds("abc"), None);
+    }
+
+    #[test]
+    fn world_summary_ignores_menu_frames_and_skips_initial_world_load() {
+        let mut r = Recorder::default();
+        // 40 s of menu frames before world start
+        (0..40).for_each(|_| r.add(1.0));
+        assert_eq!(r.summary_world(120), None);
+        r.mark_world_start();
+        // 15 s of initial world load at 10 FPS (0.1 s/frame)
+        (0..150).for_each(|_| r.add(0.1));
+        // 60 s of steady world frames at 50 FPS (0.02 s/frame)
+        (0..3000).for_each(|_| r.add(0.02));
+        // Duplicate mark_world_start must be ignored.
+        r.mark_world_start();
+        let s = r.summary_world(120).unwrap();
+        assert_eq!(s.frames, 3000);
+        assert!((s.average - 50.0).abs() < 0.05);
+        assert!((s.median_ms - 20.0).abs() < 0.05);
+
+        // Short world_secs (<= 45) uses a 10 s skip instead of 15 s.
+        let mut short = Recorder::default();
+        short.mark_world_start();
+        (0..100).for_each(|_| short.add(0.1));
+        (0..1000).for_each(|_| short.add(0.02));
+        let s_short = short.summary_world(45).unwrap();
+        assert_eq!(s_short.frames, 1000);
+        assert!((s_short.average - 50.0).abs() < 0.05);
     }
 }

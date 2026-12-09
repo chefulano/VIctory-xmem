@@ -79,6 +79,13 @@ VICTORY_FIDELITYFX_FRAMEGEN=
 # label: Direct frame generation
 VICTORY_FIDELITYFX_FRAMEGEN_DIRECT=
 
+# With frame generation: swap AMD's interpolation pass for the patched shader
+# (`<VICTORY_FIDELITYFX_DIR>/fg-edge/interpolation.dxil`, from
+# `patches/fsr3-framegen-edge-antighost.patch`) to eliminate screen-edge
+# flicker and driving ghosting.
+# label: Frame generation edge and ghosting fix
+VICTORY_FG_FIX_EDGE=
+
 # Separate 4K HUD plane, including with host FSR. Automatic for ordinary
 # Series X 1440p play; 0 opts out. Set 3840x2160 explicitly for frame generation.
 # choices: 3840x2160|0

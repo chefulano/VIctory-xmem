@@ -9,7 +9,8 @@
 
 mod edit;
 mod gpu;
-mod hook;
+// `crate::hook`: also used without the recorder (`framegen::edge`).
+use crate::hook;
 pub mod play;
 mod pso;
 pub mod record;

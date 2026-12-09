@@ -38,6 +38,7 @@ use windows::core::Interface;
 use crate::host::HostList;
 use crate::resource::HostTexture;
 
+pub(crate) mod edge;
 mod slot;
 pub(crate) use slot::Trigger;
 
@@ -407,6 +408,7 @@ pub(crate) fn load(dir: &Path) -> Result<String, String> {
         }
     };
     let _ = API.set(api);
+    edge::loaded(dir);
     Ok(path.display().to_string())
 }
 
@@ -1240,7 +1242,7 @@ impl Presentation {
             max_render: render,
             format: ffx_surface_format(self.format).unwrap_or(RGBA8_UNORM),
         };
-        match Context::create(self.api, &mut args.header) {
+        match edge::create(|| Context::create(self.api, &mut args.header)) {
             Ok(context) => {
                 tracing::info!(
                     provider = context.provider(),

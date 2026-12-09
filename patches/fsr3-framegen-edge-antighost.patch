@@ -1,0 +1,310 @@
+--- a/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation.h
++++ b/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation.h
+@@ -80,6 +80,127 @@
+     fInPaintingWeight = ffxSaturate(ffxMax(fInPaintingWeight, fFactor));
+ }
+ 
++FfxFloat32 ComputeGenerationEdgeFade(FfxFloat32x2 fRectMarginPx, FfxFloat32x2 fOffsetPx)
++{
++    // The nearer of the two opposite warps is |offset| closer to either edge.
++    // Cap the 12-display-pixel feather by displacement so a static border is unchanged.
++    const FfxFloat32x2 fMotionPx = abs(fOffsetPx);
++    const FfxFloat32x2 fWarpMarginPx = fRectMarginPx - fMotionPx;
++    const FfxFloat32x2 fFeatherPx = clamp(fMotionPx, ffxBroadcast2(FFX_FRAMEINTERPOLATION_EPSILON), ffxBroadcast2(12.0f));
++    const FfxFloat32x2 fFade = 1.0f - smoothstep(ffxBroadcast2(0.0f), fFeatherPx, fWarpMarginPx);
++    return ffxMax(fFade.x, fFade.y);
++}
++
++
++VectorFieldEntry SampleGameFieldFast(FfxFloat32x2 fUv)
++{
++    VectorFieldEntry e;
++    const FfxInt32x2 iSize = RenderSize();
++    const FfxInt32x2 iPx = clamp(FfxInt32x2(fUv * iSize), FfxInt32x2(0, 0), iSize - 1);
++    UnpackVectorFieldEntries(LoadGameFieldMv(iPx), e);
++    return e;
++}
++
++FfxBoolean IsEndpointOccludedByForeground(VectorFieldEntry center, FfxFloat32x2 fProbeUv, FfxFloat32x2 fStepUv, FfxFloat32x2 fRectSize)
++{
++    const FfxFloat32x2 vCenter = center.fMotionVector * fRectSize;
++    const FfxFloat32 fCenterSpeed = length(vCenter);
++    const FfxFloat32 fMvThresh = ffxMax(3.0f, fCenterSpeed * 0.35f);
++
++    const FfxFloat32 offsets[3] = { 0.0f, 1.5f, -1.0f };
++    FFX_UNROLL
++    for (FfxInt32 k = 0; k < 3; ++k)
++    {
++        const FfxFloat32x2 fUv = fProbeUv + fStepUv * offsets[k];
++        if (!IsUvInside(fUv))
++            continue;
++        VectorFieldEntry ep = SampleGameFieldFast(fUv);
++        if (!ep.bValid)
++            continue;
++        const FfxFloat32x2 vEp = ep.fMotionVector * fRectSize;
++        const FfxFloat32 fEpSpeed = length(vEp);
++        const FfxFloat32 fDiff = length(vEp - vCenter);
++        if (fDiff > fMvThresh)
++        {
++            const FfxBoolean bCloser = ep.bPrimary && (ep.uHighPriorityFactor > center.uHighPriorityFactor + 0.004f);
++            const FfxBoolean bStaticFg = ep.bPrimary && (fEpSpeed < fCenterSpeed * 0.45f);
++            const FfxBoolean bWakeHitsPrimary = ep.bPrimary && !center.bPrimary;
++            if (bCloser || bStaticFg || bWakeHitsPrimary)
++                return true;
++        }
++    }
++    return false;
++}
++
++// Compute MV-consistent local RGB illumination in CurrentBackbuffer around iCenterPx
++// (5-tap cross at +-4 display px). Rejecting taps with a different game MV prevents
++// dark car-bumper pixels from leaking into road illumination even 1 px below the bumper.
++FfxFloat32x3 SampleRoadIllumination(FfxInt32x2 iCenterPx, FfxFloat32x2 vRefPx, FfxFloat32x2 fRectSize)
++{
++    const FfxInt32x2 taps[5] = {
++        FfxInt32x2(0, 0),
++        FfxInt32x2(-4, 0),
++        FfxInt32x2(4, 0),
++        FfxInt32x2(0, -4),
++        FfxInt32x2(0, 4)
++    };
++    FfxFloat32x3 fSum = FfxFloat32x3(0.0f, 0.0f, 0.0f);
++    FfxFloat32 fWeight = 0.0f;
++    FFX_UNROLL
++    for (FfxInt32 i = 0; i < 5; ++i)
++    {
++        const FfxInt32x2 iTap = iCenterPx + taps[i];
++        if (!IsInRect(iTap, ColorRectBase(), ColorRectSize()))
++            continue;
++        if (i > 0)
++        {
++            const FfxFloat32x2 fTapUv = (FfxFloat32x2(iTap - ColorRectBase()) + 0.5f) / fRectSize;
++            VectorFieldEntry e = SampleGameFieldFast(fTapUv);
++            if (e.bValid && e.bPrimary)
++            {
++                const FfxFloat32 fDiff = length(e.fMotionVector * fRectSize - vRefPx);
++                if (fDiff > 4.0f)
++                    continue;
++            }
++        }
++        const FfxFloat32 w = (i == 0) ? 2.0f : 1.0f;
++        fSum += LoadCurrentBackbuffer(iTap).rgb * w;
++        fWeight += w;
++    }
++    return (fWeight > 0.0f) ? (fSum / fWeight) : LoadCurrentBackbuffer(iCenterPx).rgb;
++}
++
++// Preserve the car's ground shadow on disoccluded pixels right behind the rear bumper:
++// When +mv (prev) hit the car bumper so we warped one-sided from -mv (curr), the -mv
++// lookup can land past the edge of the car's shadow on bright sunlit road, causing a
++// bright flickering cutout under the bumper. Re-light fWarped with the local cool-blue
++// shadow illumination at iPxPos while keeping fWarped's crisp 60 FPS moving road texture.
++FfxFloat32x3 RelightDisoccludedShadow(FfxInt32x2 iPxPos, FfxInt32x2 iSrcPx, FfxFloat32x3 fWarped, FfxFloat32x2 vRefPx, FfxFloat32x2 fRectSize)
++{
++    const FfxFloat32x3 illHere = SampleRoadIllumination(iPxPos, vRefPx, fRectSize);
++    const FfxFloat32x3 illSrc  = SampleRoadIllumination(iSrcPx, vRefPx, fRectSize);
++    const FfxFloat32 lumaHere  = RGBToLuma(illHere);
++    const FfxFloat32 lumaSrc   = RGBToLuma(illSrc);
++
++    // Primary case: iPxPos is in the car's shadow (darker) while iSrcPx is sunlit road (brighter).
++    const FfxFloat32 fDarkDrop = lumaSrc - lumaHere;
++    if (fDarkDrop > 0.04f)
++    {
++        const FfxFloat32 w = smoothstep(0.04f, 0.14f, fDarkDrop);
++        const FfxFloat32x3 ratio = clamp(illHere / ffxMax(illSrc, FfxFloat32x3(0.04f, 0.04f, 0.04f)), FfxFloat32x3(0.0f, 0.0f, 0.0f), FfxFloat32x3(1.0f, 1.0f, 1.0f));
++        return ffxLerp(fWarped, fWarped * ratio, w);
++    }
++    // Reverse case: iPxPos is sunlit while iSrcPx fell into a dark tree shadow behind the car.
++    const FfxFloat32 fBrightRise = lumaHere - lumaSrc;
++    if (fBrightRise > 0.08f && lumaSrc > 0.05f)
++    {
++        const FfxFloat32 w = smoothstep(0.08f, 0.22f, fBrightRise);
++        const FfxFloat32x3 ratio = clamp(illHere / ffxMax(illSrc, FfxFloat32x3(0.06f, 0.06f, 0.06f)), FfxFloat32x3(1.0f, 1.0f, 1.0f), FfxFloat32x3(2.2f, 2.2f, 2.2f));
++        return ffxLerp(fWarped, ffxSaturate(fWarped * ratio), w);
++    }
++    return fWarped;
++}
++
+ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolatedColor, inout FfxFloat32 fInPaintingWeight)
+ {
+     const FfxFloat32x2 fUvInUpscalerOutputSpace = (FfxFloat32x2(iPxPos - ColorRectBase()) + 0.5f) / ColorRectSize();
+@@ -97,9 +218,52 @@
+     VectorFieldEntry ofMv;
+     SampleOpticalFlowMotionVectorField(fUvInScreenSpace, ofMv);
+ 
++    const FfxFloat32x2 fPxCenter = FfxFloat32x2(iPxPos) + 0.5f;
++    const FfxFloat32x2 fRectMin = FfxFloat32x2(InterpolationRectBase());
++    const FfxFloat32x2 fRectMax = fRectMin + InterpolationRectSize();
++    const FfxFloat32x2 fRectMarginPx = ffxMin(fPxCenter - fRectMin, fRectMax - fPxCenter);
++    const FfxFloat32 fEdgeFade = ComputeGenerationEdgeFade(fRectMarginPx, gameMv.fMotionVector * ColorRectSize());
++    if (fEdgeFade >= 1.0f)
++    {
++        fInterpolatedColor = LoadCurrentBackbuffer(iPxPos).rgb;
++        fInPaintingWeight = 0.0f;
++        return;
++    }
++
+     // Binarize disucclusion factor
+     FfxFloat32x2 fDisocclusionFactor = FfxFloat32x2(FFX_EQUAL(ffxSaturate(SampleDisocclusionMask(fLrUvInUpscalerOutputSpace).xy), FfxFloat32x2(1.0, 1.0)));
+ 
++    // Anti-ghost v3: MV + depth-priority consistency check at both warp endpoints.
++    const FfxFloat32x2 fGameMvPx = gameMv.fMotionVector * ColorRectSize();
++    const FfxFloat32 fGameSpeedPx = length(fGameMvPx);
++    FfxBoolean bPrevHitFg = false;
++    FfxBoolean bCurrHitFg = false;
++    FfxBoolean bMvGhostRejected = false;
++    if (fGameSpeedPx > 2.0f)
++    {
++        const FfxFloat32x2 fRayStepUv = (gameMv.fMotionVector / ffxMax(length(gameMv.fMotionVector), 1e-5f)) * (1.25f / FfxFloat32x2(RenderSize()));
++        bPrevHitFg = !gameMv.bPosOutside &&
++            IsEndpointOccludedByForeground(gameMv, fUvInUpscalerOutputSpace + gameMv.fMotionVector, fRayStepUv, ColorRectSize());
++        bCurrHitFg = !gameMv.bNegOutside &&
++            IsEndpointOccludedByForeground(gameMv, fUvInUpscalerOutputSpace - gameMv.fMotionVector, -fRayStepUv, ColorRectSize());
++        if (bPrevHitFg && !bCurrHitFg)
++        {
++            fDisocclusionFactor = FfxFloat32x2(0.0f, 1.0f);
++            bMvGhostRejected = true;
++        }
++        else if (bCurrHitFg && !bPrevHitFg)
++        {
++            fDisocclusionFactor = FfxFloat32x2(1.0f, 0.0f);
++            bMvGhostRejected = true;
++        }
++        else if (bPrevHitFg && bCurrHitFg)
++        {
++            fInterpolatedColor = LoadCurrentBackbuffer(iPxPos).rgb;
++            fInPaintingWeight = 0.0f;
++            return;
++        }
++    }
++
+     InterpolationSourceColor fPrevColorGame = SampleTextureBilinear(false, fUvInScreenSpace, +gameMv.fMotionVector * fUvLetterBoxScale, DisplaySize()); // Get in previous frame buffer, the color of interpolated pixel
+     InterpolationSourceColor fCurrColorGame = SampleTextureBilinear(true, fUvInScreenSpace, -gameMv.fMotionVector * fUvLetterBoxScale, DisplaySize()); // Get color in current framebuffer, of color of interpolated pixel
+ 
+@@ -107,21 +271,66 @@
+     InterpolationSourceColor fCurrColorOF = SampleTextureBilinear(true, fUvInScreenSpace, -ofMv.fMotionVector * fUvLetterBoxScale, DisplaySize());
+ 
+     FfxFloat32 fDisoccludedFactor = 0.0f;
++    FfxFloat32 fShadowDisocc = 0.0f;
+ 
+     // Disocclusion logic
+     {
+-        fDisocclusionFactor.x *= FfxFloat32(!gameMv.bPosOutside); // fDisocclusionFactor.x of 1 means the pos of interpolated pixel is within bounds of previous frame.
+-        fDisocclusionFactor.y *= FfxFloat32(!gameMv.bNegOutside); // fDisocclusionFactor.y of 1 means the pos of interpolated pixel is within bounds of current frame
++        fDisocclusionFactor.x *= FfxFloat32(!gameMv.bPosOutside);
++        fDisocclusionFactor.y *= FfxFloat32(!gameMv.bNegOutside);
+ 
+-        // Inpaint in bi-directional disocclusion areas
+-        updateInPaintingWeight(fInPaintingWeight, FfxFloat32(length(fDisocclusionFactor) <= FFX_FRAMEINTERPOLATION_EPSILON));
++        if (length(fDisocclusionFactor) <= FFX_FRAMEINTERPOLATION_EPSILON)
++        {
++            if (!bCurrHitFg && !gameMv.bNegOutside && fCurrColorGame.fBilinearWeightSum > 0.0f)
++            {
++                fDisocclusionFactor = FfxFloat32x2(0.0f, 1.0f);
++                bMvGhostRejected = true;
++            }
++            else
++            {
++                fInterpolatedColor = LoadCurrentBackbuffer(iPxPos).rgb;
++                fInPaintingWeight = 0.0f;
++                return;
++            }
++        }
+ 
+         FfxFloat32 t = 0.5f;
+         t += 0.5f * (1 - (fDisocclusionFactor.x));
+         t -= 0.5f * (1 - (fDisocclusionFactor.y));
+-        // Say if fDisocclusionFactor.x is 1 and fDisocclusionFactor.y = 0, then t will be 0. fInterpolatedColor will be entirely from fPrevColorGame 
+-        fInterpolatedColor = ffxLerp(fPrevColorGame.fRaw, fCurrColorGame.fRaw, ffxSaturate(t));
+-        fDisoccludedFactor = ffxSaturate(1 - ffxMin(fDisocclusionFactor.x, fDisocclusionFactor.y));
++
++        FfxFloat32x3 fCurrColorUse = fCurrColorGame.fRaw;
++        // Shadow preservation on one-sided current-frame disocclusion (e.g. behind rear bumper):
++        if (fDisocclusionFactor.x < 0.5f && fDisocclusionFactor.y > 0.5f && fGameSpeedPx > 2.5f && fCurrColorGame.fBilinearWeightSum > 0.0f)
++        {
++            const FfxFloat32x2 fSrcUv = fUvInScreenSpace - gameMv.fMotionVector * fUvLetterBoxScale;
++            const FfxInt32x2 iSrcPx = clamp(FfxInt32x2(fSrcUv * DisplaySize()), ColorRectBase(), ColorRectBase() + ColorRectSize() - 1);
++            fCurrColorUse = RelightDisoccludedShadow(FfxInt32x2(iPxPos), iSrcPx, fCurrColorGame.fRaw, fGameMvPx, ColorRectSize());
++        }
++
++        // Moving-shadow guard when both endpoints pass depth+MV checks:
++        if (fDisocclusionFactor.x > 0.5f && fDisocclusionFactor.y > 0.5f && fGameSpeedPx > 2.5f)
++        {
++            const FfxFloat32 fPairDiff = length(fPrevColorGame.fRaw - fCurrColorUse);
++            if (fPairDiff > 0.14f)
++            {
++                const FfxFloat32x3 fHere = LoadCurrentBackbuffer(iPxPos).rgb;
++                const FfxFloat32 dPrev = length(fPrevColorGame.fRaw - fHere);
++                const FfxFloat32 dCurr = length(fCurrColorUse - fHere);
++                const FfxFloat32 w = smoothstep(0.14f, 0.30f, fPairDiff);
++                if (dPrev > dCurr + 0.06f && dCurr < 0.22f)
++                {
++                    t = ffxLerp(t, 1.0f, w);
++                    fShadowDisocc = w;
++                }
++                else if (dCurr > dPrev + 0.06f && dPrev < 0.22f)
++                {
++                    t = ffxLerp(t, 0.0f, w);
++                    fShadowDisocc = w;
++                }
++            }
++        }
++
++        fInterpolatedColor = ffxLerp(fPrevColorGame.fRaw, fCurrColorUse, ffxSaturate(t));
++        fDisoccludedFactor = ffxMax(ffxSaturate(1 - ffxMin(fDisocclusionFactor.x, fDisocclusionFactor.y)), fShadowDisocc);
+ 
+         if (fPrevColorGame.fBilinearWeightSum == 0.0f)
+         {
+@@ -152,7 +361,7 @@
+             ofT = 1;
+         }
+ 
+-        const FfxFloat32x3 ofColor = ffxLerp(fPrevColorOF.fRaw, fCurrColorOF.fRaw, ofT);
++        FfxFloat32x3 ofColor = ffxLerp(fPrevColorOF.fRaw, fCurrColorOF.fRaw, ofT);
+ 
+         FfxFloat32 fOF_Sim = NormalizedDot3(fPrevColorOF.fRaw, fCurrColorOF.fRaw);
+         FfxFloat32 fGame_Sim = NormalizedDot3(fPrevColorGame.fRaw, fCurrColorGame.fRaw);
+@@ -163,7 +372,42 @@
+         const FfxFloat32 fFrameIndexFactor = FfxFloat32(FrameIndexSinceLastReset() < 10);
+         fGameMvBias = ffxLerp(fGameMvBias, 1.0f, fFrameIndexFactor);
+ 
+-        fInterpolatedColor = ffxLerp(ofColor, fInterpolatedColor, ffxSaturate(fGameMvBias));
++        fGameMvBias = ffxSaturate(fGameMvBias);
++        if (bMvGhostRejected || fDisoccludedFactor > 0.5f)
++        {
++            fGameMvBias = 1.0f;
++        }
++        else
++        {
++            const FfxFloat32 fOfVsGamePx = length((ofMv.fMotionVector - gameMv.fMotionVector) * ColorRectSize());
++            if (gameMv.bPrimary && fOfVsGamePx > 3.5f && fGame_Sim > 0.65f)
++            {
++                fGameMvBias = 1.0f;
++            }
++            else if (fShadowDisocc > 0.0f)
++            {
++                fGameMvBias = ffxLerp(fGameMvBias, 1.0f, fShadowDisocc);
++            }
++        }
++        const FfxFloat32 fOFEdgeFade = fGameMvBias < 1.0f
++            ? ComputeGenerationEdgeFade(fRectMarginPx, ofMv.fMotionVector * ColorRectSize())
++            : 0.0f;
++        if (fEdgeFade > 0.0f || fOFEdgeFade > 0.0f)
++        {
++            const FfxFloat32x3 fCurrentColor = LoadCurrentBackbuffer(iPxPos).rgb;
++            ofColor = ffxLerp(ofColor, fCurrentColor, fOFEdgeFade);
++            fInterpolatedColor = ffxLerp(ofColor, fInterpolatedColor, fGameMvBias);
++            if (fEdgeFade > 0.0f)
++            {
++                // Preserve the current-color share when a later pass applies inpainting.
++                fInPaintingWeight *= 1.0f - fEdgeFade;
++                fInterpolatedColor = ffxLerp(fInterpolatedColor, fCurrentColor, fEdgeFade / (1.0f - fInPaintingWeight));
++            }
++        }
++        else
++        {
++            fInterpolatedColor = ffxLerp(ofColor, fInterpolatedColor, fGameMvBias);
++        }
+     }
+ }
+ 

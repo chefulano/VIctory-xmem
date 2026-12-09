@@ -45,6 +45,11 @@ pub(crate) mod fence;
 pub mod frame;
 #[cfg(windows)]
 mod framegen;
+// `replay/hook.rs`: also used without the recorder (`framegen::edge`).
+#[cfg(windows)]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+#[path = "replay/hook.rs"]
+pub(crate) mod hook;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod gpuvm;
 #[cfg(windows)]

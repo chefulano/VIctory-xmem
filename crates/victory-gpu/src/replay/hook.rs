@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Methods in a copied table: more than any D3D12 interface has (an
 /// interface's private methods may follow its public ones).
-pub(super) const SLOTS: usize = 512;
+pub(crate) const SLOTS: usize = 512;
 /// Entries copied from before the table (type information).
 const PRE: usize = 4;
 
@@ -41,7 +41,7 @@ unsafe fn shim(this: *mut c_void) -> *const Shim {
 /// # Safety
 /// `this` is an object [`install`] was called for, of an interface `T` is
 /// the table of.
-pub(super) unsafe fn orig<T>(this: *mut c_void) -> &'static T {
+pub(crate) unsafe fn orig<T>(this: *mut c_void) -> &'static T {
     // SAFETY: the caller's.
     unsafe { &*(*shim(this)).orig.cast::<T>() }
 }
@@ -50,7 +50,7 @@ pub(super) unsafe fn orig<T>(this: *mut c_void) -> &'static T {
 ///
 /// # Safety
 /// As [`orig`]; `T` is what `state` pointed at.
-pub(super) unsafe fn state<T>(this: *mut c_void) -> &'static T {
+pub(crate) unsafe fn state<T>(this: *mut c_void) -> &'static T {
     // SAFETY: the caller's.
     unsafe { &*(*shim(this)).state.cast::<T>() }
 }
@@ -96,7 +96,7 @@ fn readable(at: usize, most: usize) -> usize {
 /// # Safety
 /// `this` is a live COM object no other thread uses yet; what `patch` puts
 /// into the table are functions of the methods' types.
-pub(super) unsafe fn install(
+pub(crate) unsafe fn install(
     this: *mut c_void,
     state: *const c_void,
     patch: impl FnOnce(&mut [usize; SLOTS]),
@@ -139,7 +139,7 @@ pub(super) unsafe fn install(
 ///
 /// # Safety
 /// `this` is a live COM object no other thread calls meanwhile.
-pub(super) unsafe fn bare(this: *mut c_void) -> Option<usize> {
+pub(crate) unsafe fn bare(this: *mut c_void) -> Option<usize> {
     // SAFETY: the caller's.
     unsafe {
         if !ours(this) {
@@ -155,7 +155,7 @@ pub(super) unsafe fn bare(this: *mut c_void) -> Option<usize> {
 ///
 /// # Safety
 /// `this` is a live COM object.
-pub(super) unsafe fn table(this: *mut c_void) -> usize {
+pub(crate) unsafe fn table(this: *mut c_void) -> usize {
     // SAFETY: the caller's.
     unsafe { *this.cast::<usize>() }
 }
@@ -164,7 +164,7 @@ pub(super) unsafe fn table(this: *mut c_void) -> usize {
 ///
 /// # Safety
 /// `this` is a live COM object.
-pub(super) unsafe fn ours(this: *mut c_void) -> bool {
+pub(crate) unsafe fn ours(this: *mut c_void) -> bool {
     // SAFETY: the caller's.
     let at = unsafe { table(this) };
     MADE.lock().unwrap_or_else(|e| e.into_inner()).contains(&at)
@@ -176,7 +176,7 @@ pub(super) unsafe fn ours(this: *mut c_void) -> bool {
 ///
 /// # Safety
 /// As [`install`]; `before` is a shim's table.
-pub(super) unsafe fn again(
+pub(crate) unsafe fn again(
     this: *mut c_void,
     before: usize,
     patch: impl FnOnce(&mut [usize; SLOTS]),
@@ -203,7 +203,7 @@ pub(super) unsafe fn again(
 ///
 /// # Safety
 /// `this` is a live object, used by no other thread now.
-pub(super) unsafe fn remove(this: *mut c_void) {
+pub(crate) unsafe fn remove(this: *mut c_void) {
     let made = MADE.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: as in `install`.
     unsafe {
@@ -216,9 +216,9 @@ pub(super) unsafe fn remove(this: *mut c_void) {
 }
 
 /// Classes of calls.
-pub(super) const LIST: usize = 0;
-pub(super) const DEVICE: usize = 1;
-pub(super) const QUEUE: usize = 2;
+pub(crate) const LIST: usize = 0;
+pub(crate) const DEVICE: usize = 1;
+pub(crate) const QUEUE: usize = 2;
 const CLASSES: usize = 3;
 
 #[allow(clippy::declare_interior_mutable_const)]
@@ -226,7 +226,7 @@ const ZERO: AtomicU64 = AtomicU64::new(0);
 static COUNTS: [AtomicU64; CLASSES * SLOTS] = [ZERO; CLASSES * SLOTS];
 
 /// How often a method the recorder does not record was called.
-pub(super) fn count(class: usize, slot: usize) -> u64 {
+pub(crate) fn count(class: usize, slot: usize) -> u64 {
     COUNTS[class * SLOTS + slot].load(Ordering::Relaxed)
 }
 
@@ -248,7 +248,7 @@ unsafe extern "system" fn noted<const AT: usize>() {
 }
 
 /// [`noted`] for method `SLOT` of a class, `AT` being `class * SLOTS + slot`.
-pub(super) fn noted_entry<const AT: usize>() -> usize {
+pub(crate) fn noted_entry<const AT: usize>() -> usize {
     noted::<AT> as *const () as usize
 }
 
@@ -258,7 +258,7 @@ macro_rules! method {
         std::mem::offset_of!(windows::Win32::Graphics::Direct3D12::$vtbl, $name) / 8
     };
 }
-pub(super) use method;
+pub(crate) use method;
 
 #[cfg(test)]
 mod tests {

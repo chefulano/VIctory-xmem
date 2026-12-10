@@ -340,6 +340,22 @@ _CURATED: dict[str, SettingMeta] = {
             "1": "On — Direct queue (required for good Frame Gen FPS)",
         },
     ),
+    "VICTORY_FG_FIX_EDGE": SettingMeta(
+        key="VICTORY_FG_FIX_EDGE",
+        title="Frame Gen Edge & Ghosting Fix",
+        group="Upscaling & Display",
+        summary=(
+            "Swaps AMD's frame-generation interpolation shader for the patched anti-ghosting pass "
+            "(built from patches/fsr3-framegen-edge-antighost.patch) to eliminate screen-edge flicker "
+            "and driving ghosting when Frame Generation is enabled."
+        ),
+        default_label="Default (Off)",
+        choice_labels={
+            "0": "Off — AMD's stock interpolation pass",
+            "1": "On — Patched screen-edge fade & anti-ghosting pass",
+        },
+        impacts=("Cleaner Frame Gen edges", "Requires Frame Gen"),
+    ),
     "VICTORY_UI_PLANE": SettingMeta(
         key="VICTORY_UI_PLANE",
         title="Separate 4K HUD Plane",

@@ -5955,3 +5955,32 @@ initialization.
     - Reused the exact same `99,897 / 99,897` HWRT pipeline cache (`b4563215859f0126`, `0` to make); logged `ray tracing is disabled (VICTORY_BVH_BUILDER=0); hardware ray tracing stays idle`; **`0` `XboxBvhBuilder` taps, `0` BLAS builds, `BVH 0.0G`**, full `Tex 8.1G` non-RT pool budget, **`0` errors**.
     - BuildWatch `bench_stats.txt` (90 s, `4,445` frames): **`49.4 fps` avg** (`50.8` 5 s mean; vs `49.0` / `49.3` prior 2-min `nort`), **`33.7` 1% low** (`p99 = 29.7 ms`), `20.1` 0.1% low, `40.1` lowest 1 s, `19.8 ms` median, `75.3 ms` max, **`0` `>100 ms`**, peak VRAM `15.1 GB`, `picked_textures` `longest_print_parts_ms=7.37 ms` (`0.0` wait/settle/move), `written_to_shown=11.41 ms` (`0/22` > 50 ms), `new_texture=26.00 ms` (`0/22`), `sharper_level=26.02 ms` (`0/22`), spotless screenshot.
     - **What the expectation got wrong:** Nothing regressed; both runs matched or slightly beat expectations (`rt` 1% low `24.3 → 24.8`, VRAM `15.1 → 14.9 GB`, `written_to_shown` `14.92 → 13.01 ms`; `nort` `49.4` avg / `33.7` 1% low matching/beating prior 2-min `nort` records on the unified HWRT cache).
+
+## Linux 16 GiB Host Tuning: Transparent Huge Pages (`defrag=never`)
+
+- **Problem on 16 GiB Linux hosts:** Under the default Linux Transparent Huge Page compaction mode (`/sys/kernel/mm/transparent_hugepage/defrag=madvise`), allocations that request `MADV_HUGEPAGE` (including Wine/Proton and Mesa/RADV large anonymous arenas) can stall synchronously inside kernel memory compaction and direct page reclaim (`pgscan_direct`) once system RAM becomes fragmented during streaming or long sessions.
+- **Host-side mitigation (launch-only, zero code changes):** Set `/sys/kernel/mm/transparent_hugepage/defrag` to `never` only while the game runs and restore the original setting (typically `madvise`) on exit via a shell `trap`, keeping `/sys/kernel/mm/transparent_hugepage/enabled` untouched so background hugepage allocations remain available without synchronous foreground stalls.
+- **Measured impact (`Ryzen 5 7640U / 16 GiB RAM / RX 7600M XT 8 GB Linux`):**
+  - **Open-world gameplay:** **`+2.09%` to `+2.46%`** average FPS and **`+14%`** 1% low FPS vs. `defrag=madvise`.
+  - **Fragmented-RAM heavy storm load:** **`+16.71%`** base FPS and **`-75%`** direct page-reclaim (`pgscan_direct`) stalls vs. `defrag=madvise`.
+- **Reversible launch-only wrapper:**
+
+```sh
+#!/usr/bin/env bash
+set -euo pipefail
+
+THP_DEFRAG="/sys/kernel/mm/transparent_hugepage/defrag"
+ORIG_DEFRAG="$(sed -n 's/.*\[\([^]]*\)\].*/\1/p' "$THP_DEFRAG")"
+
+restore_thp_defrag() {
+  if [[ -n "${ORIG_DEFRAG:-}" ]]; then
+    printf '%s\n' "$ORIG_DEFRAG" | sudo tee "$THP_DEFRAG" >/dev/null || true
+  fi
+}
+trap restore_thp_defrag EXIT INT TERM
+
+# Disable synchronous THP compaction for this session only
+# (leaves /sys/kernel/mm/transparent_hugepage/enabled untouched).
+printf 'never\n' | sudo tee "$THP_DEFRAG" >/dev/null
+./run.sh play "$@"
+```

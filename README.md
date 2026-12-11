@@ -770,3 +770,31 @@ SDK of `setup.sh sdk`, which the build uses already, so there is no extra step.
 ### Low-memory Linux hosts
 
 `SWAP_MAX_MB` sets the systemd scope's swap limit in MiB (default 2048; 0 disables swap). It does not create swap or increase GPU memory. Increase it only if the host has sufficient configured swap. During play startup, a warning names each AMD DRM card with less than 10 GiB of GTT; check the selected GPU before changing kernel settings. The warning does not automatically change kernel parameters or cap memory.
+
+#### Optional host tuning: disable synchronous THP compaction during gameplay
+
+On 16 GiB Linux hosts, the kernel's default Transparent Huge Page compaction policy (`/sys/kernel/mm/transparent_hugepage/defrag=madvise`) can trigger synchronous compaction and direct page-reclaim stalls (`pgscan_direct`) once RAM becomes fragmented during streaming or heavy weather scenes. Temporarily switching `defrag` to `never` for the game session (while leaving `/sys/kernel/mm/transparent_hugepage/enabled` untouched and restoring the previous value on exit) improved frame pacing on a `Ryzen 5 7640U / 16 GiB RAM / RX 7600M XT 8 GB Linux` test system by **+2.09% to +2.46% open-world FPS** and **+14% 1% low**, and by **+16.71% base FPS** with **-75% direct page-reclaim (`pgscan_direct`) stalls** under fragmented-RAM heavy storm load.
+
+Use a reversible launch-only wrapper so the host returns to its prior `defrag` setting (typically `madvise`) as soon as the game exits:
+
+```sh
+#!/usr/bin/env bash
+set -euo pipefail
+
+THP_DEFRAG="/sys/kernel/mm/transparent_hugepage/defrag"
+ORIG_DEFRAG="$(sed -n 's/.*\[\([^]]*\)\].*/\1/p' "$THP_DEFRAG")"
+
+restore_thp_defrag() {
+  if [[ -n "${ORIG_DEFRAG:-}" ]]; then
+    printf '%s\n' "$ORIG_DEFRAG" | sudo tee "$THP_DEFRAG" >/dev/null || true
+  fi
+}
+trap restore_thp_defrag EXIT INT TERM
+
+# Disable synchronous THP compaction for this session only
+# (leaves /sys/kernel/mm/transparent_hugepage/enabled untouched).
+printf 'never\n' | sudo tee "$THP_DEFRAG" >/dev/null
+./run.sh play "$@"
+```
+
+See [docs/ARCHITECTURE-PERF.md](docs/ARCHITECTURE-PERF.md#linux-16-gib-host-tuning-transparent-huge-pages-defragnever) for the measured numbers and kernel behavior notes.

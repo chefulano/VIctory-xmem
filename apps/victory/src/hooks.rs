@@ -8,13 +8,14 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 /// Installs all applicable hooks for the executable identified by `blake3_hex`,
-/// mapped at `base`. Must be called before title code executes.
-pub fn install(blake3_hex: &str, base: usize) {
+/// mapped at `base` (`image_size` bytes). Must be called before title code executes.
+pub fn install(blake3_hex: &str, base: usize, image_size: usize) {
     watchdog_heartbeat(blake3_hex, base);
     rain_height_range(blake3_hex, base);
     global_tables(blake3_hex, base);
     camera_source(blake3_hex, base);
     stream_band(blake3_hex, base);
+    fw_pool_guard(blake3_hex, base, image_size);
 }
 
 fn watchdog_heartbeat(blake3_hex: &str, base: usize) {
@@ -280,6 +281,45 @@ fn stream_band(blake3_hex: &str, base: usize) {
             rva = format_args!("{:#x}", f.rva),
             error = %e,
             "hook: tex_stream_band_from_thresholds not replaced"
+        ),
+    }
+}
+
+/// Installs the re-entrant `CRITICAL_SECTION` detour on `title+0x5247960`
+/// after verifying the exact 16-byte prologue (`VICTORY_NO_FWPOOL_GUARD=1` to disable).
+fn fw_pool_guard(blake3_hex: &str, base: usize, image_size: usize) {
+    let Some(f) = victory_game::hooks::hooks(blake3_hex).and_then(|h| h.fw_pool_guard) else {
+        tracing::debug!("hook: none for this build (fwPool race guard)");
+        return;
+    };
+    use victory_loader::fwpool::{InstallResult, NO_FWPOOL_GUARD_ENV};
+    // SAFETY: verified build hash (`blake3_hex`), mapped image of `image_size` bytes,
+    // title code not yet running.
+    match unsafe {
+        victory_loader::fwpool::install(base, image_size, f.rva, f.entry, f.rip_relative)
+    } {
+        InstallResult::DisabledByEnv => tracing::info!(
+            "hook: fwPool race guard at title+{:#x} disabled by {NO_FWPOOL_GUARD_ENV}",
+            f.rva
+        ),
+        InstallResult::OutOfBounds => tracing::warn!(
+            rva = format_args!("{:#x}", f.rva),
+            image_size = format_args!("{image_size:#x}"),
+            "hook: fwPool race guard not placed: RVA outside image"
+        ),
+        InstallResult::PrologueMismatch => tracing::warn!(
+            rva = format_args!("{:#x}", f.rva),
+            "hook: fwPool race guard not placed: 16-byte prologue mismatch"
+        ),
+        InstallResult::Placed => tracing::info!(
+            site = format_args!("{:#x}", f.rva),
+            prologue_bytes = f.entry.len(),
+            "hook: fwPool 8-worker re-entrant CRITICAL_SECTION race guard placed"
+        ),
+        InstallResult::DetourFailed(e) => tracing::warn!(
+            rva = format_args!("{:#x}", f.rva),
+            error = %e,
+            "hook: fwPool race guard detour failed"
         ),
     }
 }

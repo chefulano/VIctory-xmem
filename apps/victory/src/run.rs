@@ -571,7 +571,7 @@ pub fn run(
         // 0xffff in is_free_node (+0xad52e2).
         // SAFETY: as above.
         unsafe { victory_loader::range_allocator::apply(image.base(), size) };
-        hooks::install(&hash, image.base());
+        hooks::install(&hash, image.base(), size);
         // Direct 1:1 mouse camera, native world-map mouse, and vehicle seat /
         // camera auto-center hooks (build 1.0.2.1 only; every site verified).
         // SAFETY: mapped title image at `image.base()`; no title thread runs yet.

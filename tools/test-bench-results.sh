@@ -236,4 +236,30 @@ assert data["verdict"] == "Incomplete / Non-Comparable"
 PY
 pass "Case 5 & 6: Experimental drive, stopped route, and crash handling"
 
+# --- Case 7: BENCH_USE_CONF=1 with Intel XeSS enabled ---
+d7="$tmp/case7-xess"
+mkdir -p "$d7"
+cp "$d2/bench_stats.txt" "$d7/bench_stats.txt"
+
+env -i PATH="$PATH" BENCH_USE_CONF=1 CONSOLE=series-x VICTORY_OUTPUT=2560x1440 VICTORY_XESS=quality VICTORY_BENCH_MINUTES=6 \
+  "$script" "$d7" rt 0 "$fake_root" >/dev/null
+assert_contains "$d7/bench_results.txt" "Intel XeSS, Quality" "case7 xess portwatch"
+assert_contains "$d7/buildwatch_report.txt" "Upscaling:        XeSS Quality" "case7 xess buildwatch"
+python3 - "$d7/buildwatch_benchmark.json" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+assert data["specs"]["upscaling"] == "XeSS Quality"
+assert data["meta"]["valid"] is True
+PY
+pass "Case 7: BENCH_USE_CONF=1 with Intel XeSS Quality"
+
+world="$tmp/world"
+mkdir -p "$world"
+printf 'world_seconds=45\nworld_skip=10\nseconds=35\nframes=1050\n' > "$world/bench_stats.txt"
+env -i PATH="$PATH" "$script" "$world" nort 0 "$fake_root" >/dev/null
+assert_contains "$world/bench_results.txt" "45 s" "world duration"
+assert_contains "$world/bench_results.txt" "first 10 s after world start" "world warm-up"
+assert_contains "$world/buildwatch_benchmark.json" "45-Second Benchmark" "world title"
+pass "World-anchored duration and warm-up"
+
 echo "All tools/bench-results.sh tests passed."

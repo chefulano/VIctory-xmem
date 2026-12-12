@@ -32,19 +32,23 @@ pub fn minutes() -> u64 {
 
 fn parse_world_seconds(raw: &str) -> Option<u64> {
     raw.trim()
-        .parse::<u64>()
+        .parse()
         .ok()
-        .filter(|s| (15..=14_400).contains(s))
+        .filter(|seconds| (15..=14_400).contains(seconds))
 }
 
-/// Optional world-anchored duration in seconds (`VICTORY_BENCH_WORLD_SECONDS`,
-/// `15..=14_400`). When set, the countdown starts on the first world frame
-/// (`draws >= 500`) — or at route start when `VICTORY_BENCH_ROUTE` is active —
-/// and non-route summaries cover strictly world frames.
 pub fn world_seconds() -> Option<u64> {
-    std::env::var("VICTORY_BENCH_WORLD_SECONDS")
-        .ok()
-        .and_then(|v| parse_world_seconds(&v))
+    static SECONDS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *SECONDS.get_or_init(|| {
+        std::env::var("VICTORY_BENCH_WORLD_SECONDS")
+            .ok()
+            .as_deref()
+            .and_then(parse_world_seconds)
+    })
+}
+
+pub fn world_skip_seconds(seconds: u64) -> f64 {
+    if seconds <= 45 { 10.0 } else { 15.0 }
 }
 
 /// Maximum wait for route ground streaming, before timing starts.
@@ -68,24 +72,60 @@ fn parse_route_ground_wait(value: Option<&str>) -> u64 {
 /// long: slow boots reach the start screen well past a minute.
 const ENTER_SECONDS: std::ops::Range<f64> = 5.0..300.0;
 
+/// Draw calls per frame at or above which the title is past its trivial start
+/// screen (which draws ~a dozen calls per frame, while the world draws thousands).
+const START_SCREEN_DRAWS: u32 = 100;
+/// Consecutive high-draw frames that permanently latch the start screen as left,
+/// so opening the pause/start menu (which drops back below 100 draws/frame)
+/// never resumes auto-Enter / pad-A injection (#917).
+const WORLD_FRAMES: u32 = 8;
+
 /// The cumulative draw-call count the gpu side reports every presented frame.
 static DRAWN_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Draw calls since the previous report.
 static DRAWN_DELTA: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Consecutive presented frames with at least [`START_SCREEN_DRAWS`] draws.
+static WORLD_STREAK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Permanently set once real 3D rendering has run for [`WORLD_FRAMES`] frames.
+static LEFT_START_SCREEN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Called by the gpu side every presented frame with the cumulative count.
 pub fn note_drawn_total(total: u64) {
     let last = DRAWN_TOTAL.swap(total, std::sync::atomic::Ordering::Relaxed);
-    DRAWN_DELTA.store(
-        total.saturating_sub(last).min(u32::MAX as u64) as u32,
-        std::sync::atomic::Ordering::Relaxed,
-    );
+    let delta = total.saturating_sub(last).min(u32::MAX as u64) as u32;
+    DRAWN_DELTA.store(delta, std::sync::atomic::Ordering::Relaxed);
+    if !LEFT_START_SCREEN.load(std::sync::atomic::Ordering::Relaxed) {
+        if delta >= START_SCREEN_DRAWS {
+            if WORLD_STREAK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1 >= WORLD_FRAMES {
+                LEFT_START_SCREEN.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        } else {
+            WORLD_STREAK.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+pub fn frame_draws() -> u32 {
+    DRAWN_DELTA.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Whether the title still shows its trivial start screen: that draws about
-/// a dozen calls per frame, while menus and the world draw hundreds.
+/// a dozen calls per frame, while menus and the world draw hundreds. Once real
+/// rendering has stayed above the threshold for [`WORLD_FRAMES`] consecutive
+/// frames, this stays `false` for the rest of the process even if a pause menu
+/// or transition drops draw counts back down.
 fn start_screen() -> bool {
-    DRAWN_DELTA.load(std::sync::atomic::Ordering::Relaxed) < 100
+    !LEFT_START_SCREEN.load(std::sync::atomic::Ordering::Relaxed)
+        && frame_draws() < START_SCREEN_DRAWS
+}
+
+#[cfg(test)]
+fn reset_start_screen() {
+    DRAWN_TOTAL.store(0, std::sync::atomic::Ordering::Relaxed);
+    DRAWN_DELTA.store(0, std::sync::atomic::Ordering::Relaxed);
+    WORLD_STREAK.store(0, std::sync::atomic::Ordering::Relaxed);
+    LEFT_START_SCREEN.store(false, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Whether Enter is down at `seconds`: briefly, once a second.
@@ -273,7 +313,6 @@ pub fn downtown_height(ground: Option<f32>) -> f32 {
 #[derive(Default)]
 pub struct Recorder {
     frames: Vec<f64>,
-    world_start_idx: Option<usize>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -349,36 +388,6 @@ impl Recorder {
         if seconds > 0.0 {
             self.frames.push(seconds);
         }
-    }
-
-    /// Marks the boundary between menu/loading frames and world frames (first
-    /// frame with `draws >= 500`). Subsequent calls are ignored.
-    pub fn mark_world_start(&mut self) {
-        self.world_start_idx.get_or_insert(self.frames.len());
-    }
-
-    /// Initial world-load skip used by [`Self::summary_world`]: `15.0` s, or
-    /// `10.0` s for short (`<= 45` s) world-anchored runs.
-    pub fn world_skip_seconds(world_secs: u64) -> f64 {
-        if world_secs <= 45 { 10.0 } else { 15.0 }
-    }
-
-    /// World-anchored summary: restricts strictly to frames recorded after
-    /// [`Self::mark_world_start`] and skips [`Self::world_skip_seconds`].
-    pub fn summary_world(&self, world_secs: u64) -> Option<Summary> {
-        let start = self.world_start_idx?;
-        let world_frames = &self.frames[start..];
-        let skip = Self::world_skip_seconds(world_secs);
-        let mut at = 0.0;
-        let frames: Vec<f64> = world_frames
-            .iter()
-            .copied()
-            .filter(|dt| {
-                at += dt;
-                at > skip
-            })
-            .collect();
-        Self::summarize(&frames)
     }
 
     /// Seconds left out by [`Self::summary`] for this recording.
@@ -475,6 +484,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn world_duration_and_warmup_are_bounded() {
+        assert_eq!(parse_world_seconds("14"), None);
+        assert_eq!(parse_world_seconds(" 15 "), Some(15));
+        assert_eq!(parse_world_seconds("14400"), Some(14_400));
+        assert_eq!(parse_world_seconds("14401"), None);
+        assert_eq!(parse_world_seconds("abc"), None);
+        assert_eq!(world_skip_seconds(45), 10.0);
+        assert_eq!(world_skip_seconds(46), 15.0);
+    }
+
+    #[test]
     fn route_ground_wait_is_bounded_and_defaults_to_sixty() {
         for v in [
             None,
@@ -493,14 +513,39 @@ mod tests {
     }
 
     #[test]
-    fn start_screen_stops_once_real_draws_begin() {
-        note_drawn_total(0);
-        note_drawn_total(12);
+    fn start_screen_stops_permanently_once_real_draws_begin() {
+        reset_start_screen();
+        let mut total = 0u64;
+        note_drawn_total(total);
+        total += 12;
+        note_drawn_total(total);
         assert!(start_screen());
-        note_drawn_total(512);
+
+        // A single transient high-draw frame pauses tapping without latching permanently.
+        total += 500;
+        note_drawn_total(total);
         assert!(!start_screen());
-        // Reset so other tests see a clean baseline.
-        note_drawn_total(512);
+        total += 10;
+        note_drawn_total(total);
+        assert!(start_screen());
+
+        // Sustained 3D rendering latches start_screen off permanently.
+        for _ in 0..WORLD_FRAMES {
+            total += 500;
+            note_drawn_total(total);
+            assert!(!start_screen());
+        }
+
+        // Opening the start/pause menu or hitting a 0-draw fade stays disarmed (#917).
+        for _ in 0..16 {
+            total += 12;
+            note_drawn_total(total);
+            assert!(!start_screen());
+        }
+        note_drawn_total(total);
+        assert!(!start_screen());
+
+        reset_start_screen();
         assert!(start_screen());
     }
 
@@ -616,43 +661,5 @@ mod tests {
     fn the_drive_starts_toward_the_first_leg() {
         assert!(heading(DRIVE_WAYPOINTS[0], DRIVE_WAYPOINTS[1]) < 0.0);
         assert_eq!(DRIVE_WAYPOINTS.len(), 2);
-    }
-
-    #[test]
-    fn world_seconds_parses_bounds() {
-        assert_eq!(parse_world_seconds("14"), None);
-        assert_eq!(parse_world_seconds("15"), Some(15));
-        assert_eq!(parse_world_seconds(" 120 "), Some(120));
-        assert_eq!(parse_world_seconds("14400"), Some(14_400));
-        assert_eq!(parse_world_seconds("14401"), None);
-        assert_eq!(parse_world_seconds("abc"), None);
-    }
-
-    #[test]
-    fn world_summary_ignores_menu_frames_and_skips_initial_world_load() {
-        let mut r = Recorder::default();
-        // 40 s of menu frames before world start
-        (0..40).for_each(|_| r.add(1.0));
-        assert_eq!(r.summary_world(120), None);
-        r.mark_world_start();
-        // 15 s of initial world load at 10 FPS (0.1 s/frame)
-        (0..150).for_each(|_| r.add(0.1));
-        // 60 s of steady world frames at 50 FPS (0.02 s/frame)
-        (0..3000).for_each(|_| r.add(0.02));
-        // Duplicate mark_world_start must be ignored.
-        r.mark_world_start();
-        let s = r.summary_world(120).unwrap();
-        assert_eq!(s.frames, 3000);
-        assert!((s.average - 50.0).abs() < 0.05);
-        assert!((s.median_ms - 20.0).abs() < 0.05);
-
-        // Short world_secs (<= 45) uses a 10 s skip instead of 15 s.
-        let mut short = Recorder::default();
-        short.mark_world_start();
-        (0..100).for_each(|_| short.add(0.1));
-        (0..1000).for_each(|_| short.add(0.02));
-        let s_short = short.summary_world(45).unwrap();
-        assert_eq!(s_short.frames, 1000);
-        assert!((s_short.average - 50.0).abs() < 0.05);
     }
 }

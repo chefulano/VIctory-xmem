@@ -9,3 +9,8 @@ Categories=Game;
 Keywords=xmem;victory;gta;radv;amd;launcher;game;
 StartupNotify=true
 DBusActivatable=false
+Actions=Play;
+
+[Desktop Action Play]
+Name=Play VIctory Immediately
+Exec=xmemlauncher --play

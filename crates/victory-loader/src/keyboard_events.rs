@@ -73,12 +73,18 @@ unsafe extern "system" fn relay(me: *mut c_void, event: *const Event) {
     let menu_open = victory_core::menu::is_open();
     if MENU_WAS_OPEN.swap(menu_open, Ordering::Relaxed) != menu_open && menu_open {
         release_all_held(true);
+        clear_pad_buttons();
+        DOWN.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        *WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        IN_WHEEL.store(false, Ordering::Relaxed);
     }
     if menu_open {
         return;
     }
     // SAFETY: on the title's thread, with the title's handler and object.
-    unsafe { translate(me, &e) };
+    if unsafe { translate(me, &e) } {
+        return;
+    }
     let count = (me.object as usize + BUFFER_COUNT) as *const u16;
     // SAFETY: the buffer object's count; read without its lock, for the log only.
     let before = unsafe { count.read_volatile() };
@@ -181,6 +187,42 @@ const MENU_ACTIONS: [u32; 14] = [
     joaat("INPUT_FRONTEND_RDOWN"),
     joaat("INPUT_FRONTEND_RRIGHT"),
 ];
+/// Core menu confirm/cancel/d-pad actions eligible for the `in_menu` Pass-2 (`+0x158` bit `0x8`)
+/// fallback when Pass 1 (bit `0x2`) finds nothing (e.g. Overwrite Saved Game modal where RAGE
+/// deactivates `INPUT_FRONTEND_*` while keeping `INPUT_CURSOR_ACCEPT` active; #889).
+///
+/// Deliberately excludes `INPUT_SCRIPT_*`, `INPUT_CONTEXT_*`, `INPUT_SPECIAL_ABILITY`,
+/// `INPUT_GAME_MENU_STICK_*`, `INPUT_FRONTEND_RDOWN`/`RRIGHT`, and non-navigation menu keys so
+/// `LeftClick`/`RightClick` fall back to Accept/Cancel (not RT/LT), `W/A/S/D` fall back to D-pad
+/// (not Left Stick), and disabled keys (`X`, `P`, `CapsLock`, `Delete`, `Ctrl`, etc.) stay silent.
+const MENU_FALLBACK_ACTIONS: [u32; 18] = [
+    joaat("INPUT_MAP_MENU_ACCEPT"),
+    joaat("INPUT_GAME_MENU_ACCEPT"),
+    joaat("INPUT_FRONTEND_ACCEPT"),
+    joaat("INPUT_MAP_MENU_CANCEL"),
+    joaat("INPUT_GAME_MENU_CANCEL"),
+    joaat("INPUT_FRONTEND_CANCEL"),
+    joaat("INPUT_FRONTEND_NAV_UP"),
+    joaat("INPUT_FRONTEND_NAV_DOWN"),
+    joaat("INPUT_FRONTEND_NAV_LEFT"),
+    joaat("INPUT_FRONTEND_NAV_RIGHT"),
+    joaat("INPUT_GAME_MENU_UP"),
+    joaat("INPUT_GAME_MENU_DOWN"),
+    joaat("INPUT_GAME_MENU_LEFT"),
+    joaat("INPUT_GAME_MENU_RIGHT"),
+    joaat("INPUT_FRONTEND_UP"),
+    joaat("INPUT_FRONTEND_DOWN"),
+    joaat("INPUT_FRONTEND_LEFT"),
+    joaat("INPUT_FRONTEND_RIGHT"),
+];
+
+fn menu_fallback_actions(menu: &[u32]) -> Vec<u32> {
+    menu.iter()
+        .copied()
+        .filter(|id| MENU_FALLBACK_ACTIONS.contains(id))
+        .collect()
+}
+
 /// The arrow keys' virtual keys: left, up, right, down.
 const ARROWS: [u32; 4] = [0x25, 0x26, 0x27, 0x28];
 
@@ -236,9 +278,179 @@ pub static IN_WHEEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 /// a slight move turned the camera on and on.
 static WHEEL_OPENED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Live radial-wheel HUD visibility (`hud_quick_select`) synced from
+/// `victory_hle::mousehook::refresh_radial_wheel_cache()`.
+static RADIAL_HUD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Updates whether the title's radial wheel HUD (`hud_quick_select`) is visible.
+/// When the HUD closes after the wheel key was already released, clears [`IN_WHEEL`]
+/// immediately rather than waiting up to 50 ms for [`watch_menus`].
+pub fn set_radial_hud(open: bool) {
+    let was = RADIAL_HUD.swap(open, Ordering::Relaxed);
+    if was
+        && !open
+        && WHEEL_HOLD
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_none()
+    {
+        IN_WHEEL.store(false, Ordering::Relaxed);
+    }
+}
+
+/// GameInput `PadState.buttons` bitmasks (matching `victory-hle/src/modules/gameinput.rs`)
+/// for radial-wheel controls routed through the stand-in gamepad reading.
+const PAD_BTN_A: u32 = 0x4;
+const PAD_BTN_B: u32 = 0x8;
+const PAD_BTN_X: u32 = 0x10;
+const PAD_BTN_Y: u32 = 0x20;
+const PAD_BTN_LB: u32 = 0x400;
+const PAD_BTN_RB: u32 = 0x800;
+
+/// Keys currently held as native GameInput `PadState.buttons` (`(vk, button_bit)`):
+/// radial-wheel open (`Tab`/`Mouse4` -> `LB`) and in-wheel actions (`Q`/`R`/`F`/`Space`/`Backspace`
+/// -> `RB`/`X`/`Y`/`A`/`B`) go through `GameInput::GetGamepadState` so both `BroadcastPadEvents`
+/// (`INPUT_SYS`) and raw `CPad` (`0x1405390a0`) see the press/release cleanly without forwarding
+/// raw keyboard events that flip `LAST_ACTIVE_SOURCE` away from gamepad.
+static PAD_HELD_BUTTONS: std::sync::Mutex<Vec<(u32, u32)>> = std::sync::Mutex::new(Vec::new());
+/// Keys whose press was routed through [`PAD_HELD_BUTTONS`] and whose matching `kind == 11`
+/// release should also be suppressed from forwarding to `BUFFER_HANDLER`.
+static PAD_SUPPRESSED_KEYS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+/// Rising-edge pad button bits latched by [`press_pad_button`] so fast quick-taps (e.g. short
+/// `Tab` weapon draw/holster or quick `Q` panel switch inside the wheel) reach `GameInput` even
+/// if the key is physically released before the next 8 ms poll.
+static PAD_PENDING_TAPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn wheel_pad_button(key: u32) -> Option<u32> {
+    match key {
+        0x51 => Some(PAD_BTN_RB), // Q -> RB (switch inventory panels: Weapons <-> Items/Gear)
+        0x52 => Some(PAD_BTN_X),  // R -> X (wheel X prompts, tutorial pill cutscene #840)
+        0x46 => Some(PAD_BTN_Y),  // F -> Y (wheel Y prompts)
+        0x20 => Some(PAD_BTN_A),  // Space -> A (wheel A prompts)
+        0x08 => Some(PAD_BTN_B),  // Backspace -> B (wheel B prompts)
+        _ => None,
+    }
+}
+
+fn pad_button_for_wheel_open(id: u32, sources: &[(u32, bool, f32)]) -> Option<u32> {
+    if id == OPEN_WHEEL_ACTION && sources.len() == 1 && !sources[0].1 && sources[0].0 == 0x3008 {
+        Some(PAD_BTN_LB)
+    } else {
+        None
+    }
+}
+
+fn press_pad_button(key: u32, bit: u32) {
+    {
+        let mut held = PAD_HELD_BUTTONS.lock().unwrap_or_else(|p| p.into_inner());
+        if !held.iter().any(|&(k, _)| k == key) {
+            held.push((key, bit));
+        }
+    }
+    let mut sup = PAD_SUPPRESSED_KEYS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if !sup.contains(&key) {
+        sup.push(key);
+    }
+    PAD_PENDING_TAPS.fetch_or(bit, Ordering::Relaxed);
+}
+
+fn release_pad_button(key: u32) -> bool {
+    let was_held = {
+        let mut held = PAD_HELD_BUTTONS.lock().unwrap_or_else(|p| p.into_inner());
+        let before = held.len();
+        held.retain(|&(k, _)| k != key);
+        held.len() != before
+    };
+    let was_sup = {
+        let mut sup = PAD_SUPPRESSED_KEYS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let before = sup.len();
+        sup.retain(|&k| k != key);
+        sup.len() != before
+    };
+    was_held || was_sup
+}
+
+/// Synchronizes pad-routed radial-wheel buttons against physically held virtual keys
+/// on every 8 ms `gameinput` poll and returns the active `PadState.buttons` bitmask.
+/// Dropping released keys here delivers `LB` release on the very first 8 ms poll and
+/// prevents buttons from sticking across `Alt+Tab` or focus loss.
+pub fn sync_pad_buttons(pressed_vks: &[u8]) -> u32 {
+    let taps = PAD_PENDING_TAPS.swap(0, Ordering::Relaxed);
+    let mut released = Vec::new();
+    let bits = {
+        let mut held = PAD_HELD_BUTTONS.lock().unwrap_or_else(|p| p.into_inner());
+        held.retain(|&(vk, _)| {
+            let still_down = u8::try_from(vk).is_ok_and(|b| pressed_vks.contains(&b));
+            if !still_down {
+                released.push(vk);
+            }
+            still_down
+        });
+        held.iter().fold(0u32, |acc, &(_, bit)| acc | bit)
+    };
+    if !released.is_empty() {
+        let cleared_wheel = {
+            let mut wh = WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner());
+            if wh.is_some_and(|(wk, _, _)| released.contains(&wk)) {
+                *wh = None;
+                true
+            } else {
+                false
+            }
+        };
+        if cleared_wheel {
+            IN_WHEEL.store(RADIAL_HUD.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+    }
+    bits | taps
+}
+
+/// Clears all pad-routed radial-wheel buttons (e.g. when the `F1` overlay opens).
+pub fn clear_pad_buttons() {
+    PAD_PENDING_TAPS.store(0, Ordering::Relaxed);
+    PAD_HELD_BUTTONS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clear();
+    PAD_SUPPRESSED_KEYS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clear();
+}
+
 /// The player is in a vehicle (used for smooth steering ramp and context re-translation).
-pub(crate) static IN_VEHICLE: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+pub static IN_VEHICLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Entity-memory seat synced from `victory_hle::vehicle::seat()` (`0` = on foot,
+/// `1` = car/bike/boat driver, `2` = aircraft pilot, `3` = passenger, `u8::MAX` = unknown).
+const SEAT_DRIVER: u8 = 1;
+const SEAT_AIRCRAFT_PILOT: u8 = 2;
+const SEAT_UNKNOWN: u8 = u8::MAX;
+static SEAT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(SEAT_UNKNOWN);
+
+/// Updates the known player seat from build 1.0.2.1 ECS state (`victory_hle::vehicle`).
+pub fn set_seat(seat: u8) {
+    SEAT.store(seat, Ordering::Relaxed);
+}
+
+fn seat_is_operator() -> bool {
+    match SEAT.load(Ordering::Relaxed) {
+        SEAT_DRIVER | SEAT_AIRCRAFT_PILOT => true,
+        SEAT_UNKNOWN => IN_VEHICLE.load(Ordering::Relaxed),
+        _ => false,
+    }
+}
+
+fn seat_is_aircraft() -> Option<bool> {
+    match SEAT.load(Ordering::Relaxed) {
+        SEAT_UNKNOWN => None,
+        s => Some(s == SEAT_AIRCRAFT_PILOT),
+    }
+}
 
 /// On-foot walk modifier (scales LX/LY to [`WALK_SCALE`]; auto-clears in menus/vehicles).
 static WALKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -380,6 +592,17 @@ fn in_menu_now(base: usize) -> bool {
     context(play, nav, false, false).0
 }
 
+/// Returns whether `ptr` points to an aligned slot inside `[array, array + count * 0x160)`.
+fn valid_action_slot(ptr: usize, array: usize, count: usize) -> bool {
+    let Some(bytes) = count.checked_mul(0x160) else {
+        return false;
+    };
+    let Some(end) = array.checked_add(bytes) else {
+        return false;
+    };
+    ptr >= array && ptr < end && (ptr - array).is_multiple_of(0x160)
+}
+
 /// Looks up an action pointer by id in the live action array (read-only).
 fn find_action(base: usize, id: u32, cached: &mut usize) -> usize {
     let read32 = |at: usize| unsafe { std::ptr::read_volatile(at as *const u32) };
@@ -389,7 +612,7 @@ fn find_action(base: usize, id: u32, cached: &mut usize) -> usize {
     if count == 0 || array == 0 {
         return 0;
     }
-    if *cached == 0 || read32(*cached + 0x128) != id {
+    if !valid_action_slot(*cached, array, count) || read32(*cached + 0x128) != id {
         *cached = (0..count)
             .map(|i| array + i * 0x160)
             .find(|&a| read32(a + 0x128) == id)
@@ -449,7 +672,8 @@ fn watch_menus(base: usize) {
         if !radial && WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner()).is_none() {
             WHEEL_OPENED.store(false, Ordering::Relaxed);
         }
-        let radial = radial && WHEEL_OPENED.load(Ordering::Relaxed);
+        let radial =
+            (radial && WHEEL_OPENED.load(Ordering::Relaxed)) || RADIAL_HUD.load(Ordering::Relaxed);
         let (menu, wheel) = context(action_active(play), nav, wheel_hold_active(now), radial);
         let map_move = find_action(base, MAP_MOVE_ACTION, &mut map_move_ptr);
         let map_acc = find_action(base, MAP_ACCEPT_ACTION, &mut map_acc_ptr);
@@ -538,19 +762,49 @@ fn apply_press(
     value: f32,
     emit: impl FnMut(u32, u32, f32),
 ) {
-    apply_press_many(held, key, &[(source, axis, value)], emit);
+    apply_press_many(held, key, &[(source, axis, value)], false, emit);
 }
+
+/// The virtual keys the mouse buttons are injected as (F13, F14, F15). Outside
+/// car driving, `gameinput.rs` mirrors LMB/RMB onto pad RT/LT directly (PR #500),
+/// so a trigger source resolved from the click's own action must not be sent as
+/// well (prevents RMB from firing both LT and RT in pull prompts).
+const MOUSE_BUTTON_KEYS: [u32; 3] = [0x7c, 0x7d, 0x7e];
 
 fn apply_press_many(
     held: &mut Vec<HeldKey>,
     key: u32,
     sources: &[(u32, bool, f32)],
+    in_menu: bool,
+    emit: impl FnMut(u32, u32, f32),
+) {
+    apply_press_many_with_filter(held, key, sources, !in_menu && !seat_is_operator(), emit);
+}
+
+fn apply_press_many_with_filter(
+    held: &mut Vec<HeldKey>,
+    key: u32,
+    sources: &[(u32, bool, f32)],
+    suppress_mouse_triggers: bool,
     mut emit: impl FnMut(u32, u32, f32),
 ) {
     if held.iter().any(|h| h.key == key) || sources.is_empty() {
         return;
     }
-    for &(source, axis, value) in sources {
+    let filtered: Vec<(u32, bool, f32)> =
+        if suppress_mouse_triggers && MOUSE_BUTTON_KEYS.contains(&key) {
+            sources
+                .iter()
+                .copied()
+                .filter(|&(source, _, _)| !is_trigger(source))
+                .collect()
+        } else {
+            sources.to_vec()
+        };
+    if filtered.is_empty() {
+        return;
+    }
+    for &(source, axis, value) in &filtered {
         if axis {
             let before = axis_value(held, source);
             held.push(HeldKey {
@@ -689,7 +943,7 @@ fn press_again(base: usize, veh: bool) {
         {
             continue;
         }
-        apply_press_many(&mut held, key, &sources, |src, kind, val| {
+        apply_press_many(&mut held, key, &sources, false, |src, kind, val| {
             send_pad_event(src, kind, val)
         });
         tracing::info!(target: "keyboard_events", key = format_args!("{key:#x}"), action = format_args!("{id:#010x}"), "key still down pressed again after a menu");
@@ -744,6 +998,11 @@ pub fn held_axes() -> [f32; 6] {
 /// stick). Into a menu at once, where they did not bring up the controller screen (and a menu
 /// that saw W's trigger held would act on it); out of one with the next key ([`PENDING`]).
 fn release_all_held(into_menu: bool) {
+    PAD_PENDING_TAPS.store(0, Ordering::Relaxed);
+    PAD_HELD_BUTTONS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clear();
     let Some((object, handler)) = *RELAY_TARGET.lock().unwrap_or_else(|p| p.into_inner()) else {
         return;
     };
@@ -809,7 +1068,7 @@ fn retranslate_held(base: usize, in_menu: bool) {
             apply_release(&mut held, key, |src, kind, val| {
                 send_pad_event(src, kind, val)
             });
-            apply_press_many(&mut held, key, &new_sources, |src, kind, val| {
+            apply_press_many(&mut held, key, &new_sources, in_menu, |src, kind, val| {
                 send_pad_event(src, kind, val)
             });
         }
@@ -945,14 +1204,28 @@ fn is_axis(source: u32) -> bool {
     matches!(source, 0x3009 | 0x300c | 0x3010..=0x3013)
 }
 
+/// Converts a binding record's direction flag into its initial pad-axis value.
+/// Stick axes are bipolar (`flags == 1` -> `-1.0`), whereas LT (`0x3009`) and
+/// RT (`0x300c`) are separate unipolar `0.0..=1.0` triggers (PR #123).
+fn bound_axis_value(source: u32, flags: u32) -> f32 {
+    if is_axis(source) && !is_trigger(source) && flags == 1 {
+        -1.0
+    } else {
+        1.0
+    }
+}
+
 /// Chord/combo binding entry vtable (`0x1465B4E00`, e.g. `INPUT_SPECIAL_ABILITY` = `L3 + R3`,
 /// `INPUT_SELECT_ITEM_WHEEL` = `RB + DDown`): ALL pad sources in `desc` must be held together.
 const CHORD_ENTRY_VTABLE: usize = 0x65b_4e00;
 
-/// Plane-specific actions that the title may keep flagged active across all vehicles.
-/// Gated by [`in_plane_now`] so `A`/`D`/`I`/`J`/`K`/`L` only trigger them in planes, never in
-/// cars, bikes, boats, helicopters, or on foot.
-const PLANE_ONLY_ACTIONS: [u32; 8] = [
+/// Aircraft-specific actions that the title may keep flagged active across all vehicles.
+/// Gated by [`in_plane_now`] (backed by build 1.0.2.1 ECS `Seat::AircraftPilot`, covering
+/// planes, helicopters, and blimps, with an action-table fallback) so `W`/`S`/`A`/`D`/`I`/`J`/`K`/`L`
+/// hit aircraft throttle/yaw/pitch/roll in aircraft without ever shadowing cars, bikes, or boats.
+const PLANE_ONLY_ACTIONS: [u32; 20] = [
+    joaat("INPUT_VEH_PLANE_THROTTLE_UP"),
+    joaat("INPUT_VEH_PLANE_THROTTLE_DOWN"),
     joaat("INPUT_VEH_PLANE_YAW_LEFT"),
     joaat("INPUT_VEH_PLANE_YAW_RIGHT"),
     joaat("INPUT_VEH_PLANE_ROLL_LEFT_ONLY"),
@@ -961,6 +1234,16 @@ const PLANE_ONLY_ACTIONS: [u32; 8] = [
     joaat("INPUT_VEH_PLANE_PITCH_UP_ONLY"),
     joaat("INPUT_VEH_PLANE_PITCH_DOWN_ONLY"),
     joaat("INPUT_VEH_PLANE_PITCH_UD"),
+    joaat("INPUT_VEH_FLY_THROTTLE_UP"),
+    joaat("INPUT_VEH_FLY_THROTTLE_DOWN"),
+    joaat("INPUT_VEH_FLY_YAW_LEFT"),
+    joaat("INPUT_VEH_FLY_YAW_RIGHT"),
+    joaat("INPUT_VEH_FLY_ROLL_LEFT_ONLY"),
+    joaat("INPUT_VEH_FLY_ROLL_RIGHT_ONLY"),
+    joaat("INPUT_VEH_FLY_ROLL_LR"),
+    joaat("INPUT_VEH_FLY_PITCH_UP_ONLY"),
+    joaat("INPUT_VEH_FLY_PITCH_DOWN_ONLY"),
+    joaat("INPUT_VEH_FLY_PITCH_UD"),
 ];
 
 const PLANE_CHECK_ACTION: u32 = joaat("INPUT_VEH_PLANE_PITCH_UP_ONLY");
@@ -979,6 +1262,9 @@ fn is_plane_context(veh: bool, plane_pitch_up: bool, non_plane_veh: bool) -> boo
 }
 
 fn in_plane_now(base: usize) -> bool {
+    if let Some(aircraft) = seat_is_aircraft() {
+        return aircraft;
+    }
     // SAFETY (both): the title's action array and its objects, read only.
     let read32 = |at: usize| unsafe { std::ptr::read_volatile(at as *const u32) };
     let read = |at: usize| unsafe { std::ptr::read_volatile(at as *const usize) };
@@ -1004,10 +1290,21 @@ fn in_plane_now(base: usize) -> bool {
     is_plane_context(veh, plane_pitch_up, non_plane_veh)
 }
 
-/// Finds the first active action in `actions` that has pad binding record(s) (`0x3000..=0x3013`).
+/// Finds the first active action (`+0x158` bit `0x2`) in `actions` that has pad binding record(s)
+/// (`0x3000..=0x3013`).
+fn resolve_active_sources(base: usize, actions: &[u32]) -> Option<(u32, Vec<(u32, bool, f32)>)> {
+    resolve_sources_with_flags(base, actions, 2)
+}
+
+/// Finds the first action in `actions` whose `+0x158` state has any bit in `required_flags` set
+/// and has pad binding record(s) (`0x3000..=0x3013`).
 /// Returns `(action_id, vec![(pad_source, is_axis, value), ...])` — 1 source for normal OR entries,
 /// or all sources in the chord for `CHORD_ENTRY_VTABLE` entries so holding the PC key holds the full chord.
-fn resolve_active_sources(base: usize, actions: &[u32]) -> Option<(u32, Vec<(u32, bool, f32)>)> {
+fn resolve_sources_with_flags(
+    base: usize,
+    actions: &[u32],
+    required_flags: u32,
+) -> Option<(u32, Vec<(u32, bool, f32)>)> {
     // SAFETY (both): the title's action array and its objects, read only.
     let read32 = |at: usize| unsafe { std::ptr::read_volatile(at as *const u32) };
     let read = |at: usize| unsafe { std::ptr::read_volatile(at as *const usize) };
@@ -1027,7 +1324,10 @@ fn resolve_active_sources(base: usize, actions: &[u32]) -> Option<(u32, Vec<(u32
         else {
             continue;
         };
-        if read32(action + 0x158) & 2 == 0 || read32(action + 4) == 0 || read(action + 8) == 0 {
+        if read32(action + 0x158) & required_flags == 0
+            || read32(action + 4) == 0
+            || read(action + 8) == 0
+        {
             continue;
         }
         let entry = read(read(action + 8));
@@ -1053,7 +1353,7 @@ fn resolve_active_sources(base: usize, actions: &[u32]) -> Option<(u32, Vec<(u32
                 continue;
             }
             let axis = is_axis(source);
-            let value = if axis && flags == 1 { -1.0 } else { 1.0 };
+            let value = bound_axis_value(source, flags);
             out.push((source, axis, value));
             if !is_chord {
                 break;
@@ -1070,9 +1370,12 @@ fn resolve_active_sources(base: usize, actions: &[u32]) -> Option<(u32, Vec<(u32
 /// right now (+0x158 bit 2), sent as that action's own pad source to the title's buffer, combining
 /// simultaneous held keys cleanly (so W+S / A+D never cancel each other dead on release).
 ///
+/// Returns `true` when the key was routed through native GameInput `PadState.buttons`
+/// ([`PAD_HELD_BUTTONS`]) and its raw keyboard event must NOT be forwarded to `BUFFER_HANDLER`.
+///
 /// # Safety
 /// On the title's thread, inside the keyboard's event broadcast.
-unsafe fn translate(me: &Relay, e: &Event) {
+unsafe fn translate(me: &Relay, e: &Event) -> bool {
     let key = e.source >> 8;
     let (play, menu) = {
         let mut map = KEY_MAP.lock().unwrap_or_else(|p| p.into_inner());
@@ -1080,24 +1383,30 @@ unsafe fn translate(me: &Relay, e: &Event) {
             map.refresh();
         }
         let Some((_, play, menu)) = map.entries.iter().find(|(k, _, _)| *k == key) else {
-            return;
+            return false;
         };
         (play.clone(), menu.clone())
     };
-    {
+    let alt_held = {
         let mut down = DOWN.lock().unwrap_or_else(|p| p.into_inner());
         match e.kind {
             7 if !down.contains(&key) => down.push(key),
             11 => down.retain(|&k| k != key),
             _ => {}
         }
-    }
+        down.contains(&0xa4)
+    };
     let base = IMAGE.load(Ordering::Relaxed);
-    let in_menu = in_menu_now(base) && !IN_WHEEL.load(Ordering::Relaxed);
+    let wheel_now = IN_WHEEL.load(Ordering::Relaxed) || RADIAL_HUD.load(Ordering::Relaxed);
+    let in_menu = in_menu_now(base) && !wheel_now;
+    // Don't open the weapon wheel on Alt+Tab window switching.
+    if e.kind == 7 && key == 0x09 && alt_held && !in_menu {
+        return false;
+    }
     // In play the arrow keys are the stand-in pad's d-pad ([`arrows_are_dpad`]);
     // one pressed in a menu is still released below.
     if e.kind == 7 && !in_menu && arrows_are_dpad() && ARROWS.contains(&key) {
-        return;
+        return false;
     }
     // In play only the play actions; in a menu the menu actions first.
     let actions: Vec<u32> = if in_menu {
@@ -1106,9 +1415,10 @@ unsafe fn translate(me: &Relay, e: &Event) {
         play
     };
     let in_veh = !in_menu && IN_VEHICLE.load(Ordering::Relaxed);
+    let in_aircraft = seat_is_aircraft().unwrap_or(false);
     let send = |source: u32, kind: u32, value: f32| {
         let final_val = if kind == 3 {
-            if in_veh && source == 0x3010 {
+            if in_veh && !in_aircraft && source == 0x3010 {
                 STEER_RAMP
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
@@ -1148,7 +1458,7 @@ unsafe fn translate(me: &Relay, e: &Event) {
                     }
                 }
             }
-            return;
+            return false;
         }
         if actions.first().copied() == Some(WALK_HOLD) {
             if matches!(e.kind, 7 | 11) {
@@ -1160,15 +1470,76 @@ unsafe fn translate(me: &Relay, e: &Event) {
                     }
                 }
             }
-            return;
+            return false;
         }
     }
+    static SAID: AtomicU64 = AtomicU64::new(0);
     match e.kind {
         7 => {
             if held.iter().any(|h| h.key == key) {
-                return;
+                return false;
             }
-            if let Some((id, sources)) = resolve_active_sources(base, &actions) {
+            let in_wheel = IN_WHEEL.load(Ordering::Relaxed) || RADIAL_HUD.load(Ordering::Relaxed);
+            // While a radial wheel is open, route wheel buttons (Q -> RB inventory panel
+            // switch, R -> X, F -> Y, Space -> A, Backspace -> B) through native GameInput
+            // `PadState.buttons` so both `INPUT_SYS` and `CPad` see them cleanly and no
+            // trailing keyboard event flips `LAST_ACTIVE_SOURCE` away from gamepad.
+            if in_wheel
+                && !in_menu
+                && let Some(bit) = wheel_pad_button(key)
+            {
+                let is_wheel_opener = WHEEL_HOLD
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .is_some_and(|(wk, _, _)| wk == key);
+                if !is_wheel_opener {
+                    drop(held);
+                    press_pad_button(key, bit);
+                    if SAID.fetch_add(1, Ordering::Relaxed) < 2000 {
+                        tracing::info!(
+                            target: "keyboard_events",
+                            key = format_args!("{key:#x}"),
+                            pad_button = format_args!("{bit:#x}"),
+                            "radial wheel key routed via native pad button"
+                        );
+                    }
+                    return true;
+                }
+            }
+            let (resolved, fallback) = match resolve_active_sources(base, &actions) {
+                Some(hit) => (Some(hit), false),
+                None if in_menu => {
+                    let fb = menu_fallback_actions(&menu);
+                    (resolve_sources_with_flags(base, &fb, 8), true)
+                }
+                None => (None, false),
+            };
+            if let Some((id, sources)) = resolved {
+                // Route weapon-wheel hold (`INPUT_OPEN_WHEEL_MENU`, source `0x3008` LB)
+                // through native GameInput `PadState.buttons` (`LEFT_SHOULDER`) rather than
+                // injecting `0x3008` + raw `0x0900` into `BUFFER_HANDLER`: `BroadcastPadEvents`
+                // emits the identical `0x3008` event AND `CPad` sees `LB` held/released in sync
+                // with `WheelStick` while `LAST_ACTIVE_SOURCE` stays on gamepad across release.
+                if !in_menu
+                    && let Some(bit) = pad_button_for_wheel_open(id, &sources)
+                {
+                    drop(held);
+                    *WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some((key, std::time::Instant::now(), std::time::Duration::ZERO));
+                    IN_WHEEL.store(true, Ordering::Relaxed);
+                    WHEEL_OPENED.store(true, Ordering::Relaxed);
+                    press_pad_button(key, bit);
+                    if SAID.fetch_add(1, Ordering::Relaxed) < 2000 {
+                        tracing::info!(
+                            target: "keyboard_events",
+                            key = format_args!("{key:#x}"),
+                            action = format_args!("{id:#010x}"),
+                            pad_button = format_args!("{bit:#x}"),
+                            "wheel open key routed via native pad button"
+                        );
+                    }
+                    return true;
+                }
                 // (Also where walking is off: a wheel's key that opens it is
                 // play, `context`.)
                 if matches!(id, OPEN_WHEEL_ACTION | OPEN_EMOTE_WHEEL | SELECT_ITEM_WHEEL) {
@@ -1186,24 +1557,26 @@ unsafe fn translate(me: &Relay, e: &Event) {
                 }
                 let (source, value) = (sources[0].0, sources[0].2);
                 let chord = sources.len();
-                apply_press_many(&mut held, key, &sources, send);
-                static SAID: AtomicU64 = AtomicU64::new(0);
+                apply_press_many(&mut held, key, &sources, in_menu, send);
                 if SAID.fetch_add(1, Ordering::Relaxed) < 2000 {
-                    tracing::info!(target: "keyboard_events", key = format_args!("{key:#x}"), action = format_args!("{id:#010x}"), source = format_args!("{source:#x}"), chord, value, "key sent as its active action's pad source");
+                    tracing::info!(target: "keyboard_events", key = format_args!("{key:#x}"), action = format_args!("{id:#010x}"), source = format_args!("{source:#x}"), chord, value, fallback, "key sent as its active action's pad source");
                 }
             }
+            false
         }
         11 => {
             {
                 let mut wh = WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner());
                 if wh.is_some_and(|(k, _, _)| k == key) {
                     *wh = None;
-                    IN_WHEEL.store(false, Ordering::Relaxed);
+                    IN_WHEEL.store(RADIAL_HUD.load(Ordering::Relaxed), Ordering::Relaxed);
                 }
             }
             apply_release(&mut held, key, send);
+            drop(held);
+            release_pad_button(key)
         }
-        _ => {}
+        _ => false,
     }
 }
 
@@ -1467,8 +1840,54 @@ unsafe fn hook_activation(base: usize) {
     tracing::info!(target: "keyboard_events", binds = BINDS.get().map_or(0, Vec::len), "keyboard bindings go in at each action activation");
 }
 
-/// Starts the subscriber thread when `VICTORY_KEYBOARD_EVENTS` is `1` or `log`.
+fn parse_falsy(v: &str) -> bool {
+    matches!(
+        v.trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "no" | "off"
+    )
+}
+
+/// Resolves whether native KB/M mode (`VICTORY_NATIVE_INPUT`) is enabled.
+/// On by default unless `VICTORY_NATIVE_INPUT` is explicitly falsy
+/// (`0|false|no|off`). Setting `VICTORY_KBM_PC=1` (e.g. from the launcher's
+/// "PC Keyboard & Mouse Controls" toggle) keeps native mode active instead of
+/// silently downgrading to the legacy static controller pad (#931).
+pub fn native_input_enabled(native_env: Option<&str>, _kbm_pc_env: Option<&str>) -> bool {
+    if let Some(raw) = native_env.map(str::trim).filter(|s| !s.is_empty()) {
+        return !parse_falsy(raw);
+    }
+    true
+}
+
+/// Whether native KB/M mode is active for this process.
+pub fn native_input() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        native_input_enabled(
+            std::env::var("VICTORY_NATIVE_INPUT").ok().as_deref(),
+            std::env::var("VICTORY_KBM_PC").ok().as_deref(),
+        )
+    })
+}
+
+/// Returns `Some(forward)` when `keyboard_events` should start, or `None` when disabled.
+fn should_start_events(native: bool, events_env: Option<&str>) -> Option<bool> {
+    match events_env.map(str::trim).filter(|s| !s.is_empty()) {
+        Some("0") => None,
+        Some("log") => Some(false),
+        Some("1") => Some(true),
+        _ => native.then_some(true),
+    }
+}
+
+/// Starts the subscriber thread when native KB/M mode or `VICTORY_KEYBOARD_EVENTS` (`1` / `log`) is active.
 pub fn start(base: usize) {
+    let Some(forward) = should_start_events(
+        native_input(),
+        std::env::var("VICTORY_KEYBOARD_EVENTS").ok().as_deref(),
+    ) else {
+        return;
+    };
     IMAGE.store(base, Ordering::Relaxed);
     if let Ok(spec) = std::env::var("VICTORY_KEY_ACTIONS") {
         let entries = parse_key_actions(&spec);
@@ -1498,11 +1917,6 @@ pub fn start(base: usize) {
             unsafe { hook_activation(base) };
         }
     }
-    let forward = match std::env::var("VICTORY_KEYBOARD_EVENTS").as_deref() {
-        Ok("0") => return,
-        Ok("log") => false,
-        _ => true,
-    };
     let spawned = std::thread::Builder::new().name("keyboard events".into()).spawn(move || {
         let read = |at: usize| -> usize {
             // SAFETY: pointer-sized words of the mapped image or of title objects it points at.
@@ -1690,6 +2104,7 @@ mod tests {
             &mut held,
             0x14,
             &[(0x300a, false, 1.0), (0x300d, false, 1.0)],
+            false,
             &mut emit,
         );
         // Holding Shift (0xA0) for L3 while CapsLock is down should NOT double-emit L3,
@@ -1791,5 +2206,248 @@ mod tests {
         }
         assert!(MENU_ACTIONS.contains(&joaat("INPUT_FRONTEND_RDOWN")));
         assert!(MENU_ACTIONS.contains(&joaat("INPUT_FRONTEND_RRIGHT")));
+    }
+
+    #[test]
+    fn menu_fallback_actions_only_allow_core_confirm_cancel_and_dpad() {
+        let map = parse_native_keys(include_str!("../../../config/native-keys.default.txt"));
+        let fb_for = |vk: u32| {
+            let menu = map
+                .iter()
+                .find(|(k, _, _)| *k == vk)
+                .map(|(_, _, menu)| menu.as_slice())
+                .expect("key missing from default native keys");
+            menu_fallback_actions(menu)
+        };
+
+        // Enter / Space confirm; Esc / Backspace cancel.
+        for vk in [0x0du32, 0x20] {
+            assert_eq!(
+                fb_for(vk),
+                vec![
+                    joaat("INPUT_MAP_MENU_ACCEPT"),
+                    joaat("INPUT_GAME_MENU_ACCEPT"),
+                    joaat("INPUT_FRONTEND_ACCEPT"),
+                ]
+            );
+        }
+        for vk in [0x1bu32, 0x08] {
+            assert_eq!(
+                fb_for(vk),
+                vec![
+                    joaat("INPUT_MAP_MENU_CANCEL"),
+                    joaat("INPUT_GAME_MENU_CANCEL"),
+                    joaat("INPUT_FRONTEND_CANCEL"),
+                ]
+            );
+        }
+
+        // LeftClick / RightClick skip INPUT_SCRIPT_RT/LT and fall back to Accept/Cancel.
+        assert_eq!(fb_for(0x7c)[0], joaat("INPUT_MAP_MENU_ACCEPT"));
+        assert!(!fb_for(0x7c).contains(&joaat("INPUT_SCRIPT_RT")));
+        assert_eq!(fb_for(0x7d)[0], joaat("INPUT_MAP_MENU_CANCEL"));
+        assert!(!fb_for(0x7d).contains(&joaat("INPUT_SCRIPT_LT")));
+
+        // WASD skip INPUT_GAME_MENU_STICK_* and fall back to D-pad navigation.
+        assert_eq!(fb_for(b'W' as u32)[0], joaat("INPUT_FRONTEND_NAV_UP"));
+        assert_eq!(fb_for(b'S' as u32)[0], joaat("INPUT_FRONTEND_NAV_DOWN"));
+        assert_eq!(fb_for(b'A' as u32)[0], joaat("INPUT_FRONTEND_NAV_LEFT"));
+        assert_eq!(fb_for(b'D' as u32)[0], joaat("INPUT_FRONTEND_NAV_RIGHT"));
+
+        // Arrow keys keep their D-pad navigation actions.
+        assert_eq!(fb_for(0x26)[0], joaat("INPUT_GAME_MENU_UP"));
+        assert_eq!(fb_for(0x28)[0], joaat("INPUT_GAME_MENU_DOWN"));
+        assert_eq!(fb_for(0x25)[0], joaat("INPUT_GAME_MENU_LEFT"));
+        assert_eq!(fb_for(0x27)[0], joaat("INPUT_GAME_MENU_RIGHT"));
+
+        // Non-navigation / disabled keys stay silent on Pass-2 fallback.
+        for vk in [
+            0x14u32, // CapsLock
+            b'P' as u32,
+            0x2e, // Delete
+            0x24, // Home
+            b'O' as u32,
+            0xa2, // LCtrl
+            0xa0, // LShift
+            0x09, // Tab
+            b'F' as u32,
+            b'R' as u32,
+            b'C' as u32,
+            b'V' as u32,
+            b'X' as u32,
+        ] {
+            assert!(
+                fb_for(vk).is_empty(),
+                "vk {vk:#x} unexpectedly had Pass-2 menu fallback actions"
+            );
+        }
+    }
+
+    #[test]
+    fn valid_action_slot_rejects_out_of_bounds_and_misaligned_pointers() {
+        let base = 0x1000_0000usize;
+        assert!(valid_action_slot(base, base, 4));
+        assert!(valid_action_slot(base + 3 * 0x160, base, 4));
+        assert!(!valid_action_slot(0, base, 4));
+        assert!(!valid_action_slot(base - 0x160, base, 4));
+        assert!(!valid_action_slot(base + 4 * 0x160, base, 4));
+        assert!(!valid_action_slot(base + 4, base, 4));
+        assert!(!valid_action_slot(base, base, 0));
+    }
+
+    #[test]
+    fn native_input_and_keyboard_events_precedence() {
+        // Default: native mode on, including when VICTORY_KBM_PC=1 is set in run.conf (#931).
+        assert!(native_input_enabled(None, None));
+        assert!(native_input_enabled(Some(""), Some("0")));
+        assert!(native_input_enabled(None, Some("1")));
+        assert!(native_input_enabled(None, Some(" true ")));
+        assert!(native_input_enabled(Some("1"), Some("1")));
+        // Explicit VICTORY_NATIVE_INPUT=0/false disables native mode.
+        assert!(!native_input_enabled(Some("0"), None));
+        assert!(!native_input_enabled(Some("0"), Some("1")));
+        assert!(!native_input_enabled(Some(" false "), None));
+        assert!(!native_input_enabled(Some("off"), Some("0")));
+
+        // keyboard_events follows native_input unless VICTORY_KEYBOARD_EVENTS overrides.
+        assert_eq!(should_start_events(true, None), Some(true));
+        assert_eq!(should_start_events(false, None), None);
+        assert_eq!(should_start_events(true, Some("0")), None);
+        assert_eq!(should_start_events(false, Some("1")), Some(true));
+        assert_eq!(should_start_events(false, Some("log")), Some(false));
+        assert_eq!(should_start_events(true, Some("log")), Some(false));
+    }
+
+    #[test]
+    fn trigger_binding_direction_never_suppresses_left_trigger() {
+        assert_eq!(bound_axis_value(0x3009, 1), 1.0);
+        assert_eq!(bound_axis_value(0x300c, 1), 1.0);
+        assert_eq!(bound_axis_value(0x3010, 1), -1.0);
+        assert_eq!(bound_axis_value(0x3010, 0), 1.0);
+    }
+
+    #[test]
+    fn a_mouse_button_sends_no_trigger_source_off_driver_seat() {
+        let mut held = Vec::new();
+        let mut events = Vec::new();
+        apply_press_many_with_filter(
+            &mut held,
+            0x7d,
+            &[(0x300c, false, 1.0), (0x3006, false, 1.0)],
+            true,
+            |s, k, v| events.push((s, k, v)),
+        );
+        assert_eq!(events, [(0x3006, 7, 1.0)]);
+        assert_eq!(held.len(), 1);
+
+        // Keyboard keys keep their trigger sources.
+        let mut held = Vec::new();
+        let mut events = Vec::new();
+        apply_press_many_with_filter(
+            &mut held,
+            u32::from(b'Z'),
+            &[(0x300c, false, 1.0)],
+            true,
+            |s, k, v| events.push((s, k, v)),
+        );
+        assert_eq!(events, [(0x300c, 7, 1.0)]);
+    }
+
+    #[test]
+    fn default_native_keys_cover_aircraft_throttle_heli_zoom_and_right_shift() {
+        let map = parse_native_keys(include_str!("../../../config/native-keys.default.txt"));
+        let find_play = |vk: u32| {
+            map.iter()
+                .find(|(k, _, _)| *k == vk)
+                .map(|(_, play, _)| play.as_slice())
+                .expect("key missing from default native keys")
+        };
+        assert_eq!(find_play(b'W' as u32)[0], joaat("INPUT_VEH_PLANE_THROTTLE_UP"));
+        assert_eq!(find_play(b'W' as u32)[1], joaat("INPUT_VEH_FLY_THROTTLE_UP"));
+        assert_eq!(find_play(b'S' as u32)[0], joaat("INPUT_VEH_PLANE_THROTTLE_DOWN"));
+        assert_eq!(find_play(b'S' as u32)[1], joaat("INPUT_VEH_FLY_THROTTLE_DOWN"));
+        assert!(find_play(b'I' as u32).contains(&joaat("INPUT_VEH_FLY_PITCH_DOWN_ONLY")));
+        assert!(find_play(b'K' as u32).contains(&joaat("INPUT_VEH_FLY_PITCH_UP_ONLY")));
+        assert!(find_play(b'J' as u32).contains(&joaat("INPUT_VEH_FLY_ROLL_LEFT_ONLY")));
+        assert!(find_play(b'L' as u32).contains(&joaat("INPUT_VEH_FLY_ROLL_RIGHT_ONLY")));
+        assert!(find_play(0x81).contains(&joaat("INPUT_SNIPER_ZOOM_IN_ONLY")));
+        assert!(find_play(0x82).contains(&joaat("INPUT_SNIPER_ZOOM_OUT_ONLY")));
+        assert!(find_play(0xa1).contains(&joaat("INPUT_SPRINT")));
+        assert_eq!(find_play(b'Q' as u32)[0], joaat("INPUT_SELECT_NEXT_WHEEL"));
+    }
+
+    #[test]
+    fn radial_wheel_pad_button_mappings_match_prompts_and_open_action() {
+        assert_eq!(wheel_pad_button(b'Q' as u32), Some(PAD_BTN_RB));
+        assert_eq!(wheel_pad_button(b'R' as u32), Some(PAD_BTN_X));
+        assert_eq!(wheel_pad_button(b'F' as u32), Some(PAD_BTN_Y));
+        assert_eq!(wheel_pad_button(0x20), Some(PAD_BTN_A));
+        assert_eq!(wheel_pad_button(0x08), Some(PAD_BTN_B));
+        assert_eq!(wheel_pad_button(0x09), None);
+        assert_eq!(wheel_pad_button(b'W' as u32), None);
+
+        assert_eq!(
+            pad_button_for_wheel_open(OPEN_WHEEL_ACTION, &[(0x3008, false, 1.0)]),
+            Some(PAD_BTN_LB)
+        );
+        // Vehicle Tab action or non-LB binding stays on the normal relay path.
+        assert_eq!(
+            pad_button_for_wheel_open(joaat("INPUT_VEH_SELECT_NEXT_WEAPON"), &[(0x3007, false, 1.0)]),
+            None
+        );
+        assert_eq!(
+            pad_button_for_wheel_open(OPEN_WHEEL_ACTION, &[(0x3004, false, 1.0)]),
+            None
+        );
+        assert_eq!(
+            pad_button_for_wheel_open(OPEN_WHEEL_ACTION, &[(0x3008, true, 1.0)]),
+            None
+        );
+    }
+
+    #[test]
+    fn pad_routed_wheel_buttons_sync_suppress_release_and_preserve_quick_taps() {
+        clear_pad_buttons();
+        *WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        RADIAL_HUD.store(false, Ordering::Relaxed);
+        IN_WHEEL.store(false, Ordering::Relaxed);
+
+        // Hold Tab -> LB stays active while 0x09 is down.
+        *WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some((0x09, std::time::Instant::now(), std::time::Duration::ZERO));
+        IN_WHEEL.store(true, Ordering::Relaxed);
+        press_pad_button(0x09, PAD_BTN_LB);
+        assert_eq!(sync_pad_buttons(&[0x09]), PAD_BTN_LB);
+        assert_eq!(sync_pad_buttons(&[0x09]), PAD_BTN_LB);
+
+        // HUD opens; pressing Q adds RB alongside LB.
+        set_radial_hud(true);
+        press_pad_button(b'Q' as u32, PAD_BTN_RB);
+        assert_eq!(sync_pad_buttons(&[0x09, b'Q']), PAD_BTN_LB | PAD_BTN_RB);
+
+        // Releasing Q before relay runs drops RB on poll, while relay release still suppresses
+        // raw keyboard forwarding once and returns false thereafter.
+        assert_eq!(sync_pad_buttons(&[0x09]), PAD_BTN_LB);
+        assert!(release_pad_button(b'Q' as u32));
+        assert!(!release_pad_button(b'Q' as u32));
+
+        // Releasing Tab drops LB immediately on poll while keeping IN_WHEEL true until HUD closes.
+        assert_eq!(sync_pad_buttons(&[]), 0);
+        assert!(IN_WHEEL.load(Ordering::Relaxed));
+        assert!(WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner()).is_none());
+        assert!(release_pad_button(0x09));
+        assert!(!release_pad_button(0x09));
+
+        // When hud_quick_select closes, set_radial_hud(false) immediately clears IN_WHEEL.
+        set_radial_hud(false);
+        assert!(!IN_WHEEL.load(Ordering::Relaxed));
+
+        // Quick-tap: press + release before the next 8 ms poll still delivers one rising edge.
+        press_pad_button(b'Q' as u32, PAD_BTN_RB);
+        assert!(release_pad_button(b'Q' as u32));
+        assert_eq!(sync_pad_buttons(&[]), PAD_BTN_RB);
+        assert_eq!(sync_pad_buttons(&[]), 0);
+
+        clear_pad_buttons();
     }
 }

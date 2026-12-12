@@ -59,9 +59,16 @@ class PackagingAndPolicyTests(unittest.TestCase):
         desktop_txt = (LAUNCHER_ROOT / "data" / "desktop.txt").read_text(encoding="utf-8")
         self.assertIn("Name=Xmemlauncher\n", desktop_txt)
         self.assertIn("Exec=xmemlauncher\n", desktop_txt)
+        self.assertIn("[Desktop Action Play]\n", desktop_txt)
+        self.assertIn("Exec=xmemlauncher --play", desktop_txt)
 
         metainfo_txt = (LAUNCHER_ROOT / "data" / "metainfo.xml.txt").read_text(encoding="utf-8")
         self.assertIn("<name>Xmemlauncher</name>", metainfo_txt)
+
+        from victory_launcher import config as launcher_config
+
+        build_py = (LAUNCHER_ROOT / "build_flatpak.py").read_text(encoding="utf-8")
+        self.assertIn(f'VERSION = "{launcher_config.VERSION}"', build_py)
 
     def test_launcher_files_comply_with_repo_asset_policy(self) -> None:
         files = [REPO_ROOT / "install-launcher.sh", REPO_ROOT / "install.sh"]

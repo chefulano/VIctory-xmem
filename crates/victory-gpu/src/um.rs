@@ -333,6 +333,48 @@ const CARD_KEPT_FOR_HOST: u64 = 12 << 30;
 const CARD_FOR_TITLE_AT_LEAST: u64 = 1 << 30;
 /// What `VICTORY_TITLE_VRAM_MB` leaves the host at least, of what the CPU reaches.
 const CARD_KEPT_FOR_HOST_AT_LEAST: u64 = 4 << 30;
+/// Cards at or below this CPU-reachable VRAM size use a proportional default
+/// title room instead of subtracting [`CARD_KEPT_FOR_HOST`], which floors
+/// 8-12 GiB cards at 1 GiB and blocks both static and demand VRAM promotion.
+/// Cards above 14 GiB (16, 20, 24 GiB) keep the exact `reached - 12 GiB` rule.
+const CARD_PROPORTIONAL_CEIL: u64 = 14 << 30;
+/// Exact `5 / 16` (`0.3125`) proportional share (~2,560 MiB on an 8 GiB card).
+const CARD_PROPORTIONAL_NUM: u64 = 5;
+const CARD_PROPORTIONAL_DEN: u64 = 16;
+
+/// Card VRAM room reserved for title memory given CPU-reachable device-local
+/// VRAM `reached` and an optional `VICTORY_TITLE_VRAM_MB` override.
+fn title_vram_room(reached: u64, asked_mb: Option<u64>) -> u64 {
+    let max_room = reached.saturating_sub(CARD_KEPT_FOR_HOST_AT_LEAST);
+    match asked_mb {
+        Some(mb) => mb
+            .saturating_mul(1 << 20)
+            .min(max_room)
+            .max(CARD_FOR_TITLE_AT_LEAST),
+        None if reached <= CARD_PROPORTIONAL_CEIL => (reached.saturating_mul(CARD_PROPORTIONAL_NUM)
+            / CARD_PROPORTIONAL_DEN)
+            .min(max_room)
+            .max(CARD_FOR_TITLE_AT_LEAST),
+        None => reached
+            .saturating_sub(CARD_KEPT_FOR_HOST)
+            .max(CARD_FOR_TITLE_AT_LEAST),
+    }
+}
+
+/// Headroom kept free below `room` before static write-combined pools pin
+/// contiguous VRAM. Equals [`STATIC_CARD_HEADROOM`] (2 GiB) whenever
+/// `room >= 4 GiB` (all >=16 GiB cards); scales as `room / 2` on smaller rooms.
+fn static_card_headroom(room: u64) -> u64 {
+    (room / 2).min(STATIC_CARD_HEADROOM)
+}
+
+/// Whether pinning a static write-combined pool of `bytes` fits within `room`
+/// while preserving [`static_card_headroom`].
+fn static_card_fits(live: u64, bytes: u64, room: u64) -> bool {
+    live.saturating_add(bytes)
+        .saturating_add(static_card_headroom(room))
+        <= room
+}
 
 const PAGES: usize = 1 << 21;
 static COVER: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 64];
@@ -606,28 +648,26 @@ fn card_memory(memory: &MemoryProperties) -> Option<(u32, u64)> {
         );
         return None;
     }
-    // The formula gives a 20 GB card 8 GiB for the title;
-    // `VICTORY_TITLE_VRAM_MB` names the room instead (read once: `load`).
-    let room = match std::env::var("VICTORY_TITLE_VRAM_MB")
+    // The formula gives a 20 GB card 8 GiB for the title, and scales
+    // proportionally (`5 / 16`) on <=14 GiB cards so 8-12 GiB cards are not
+    // floored at 1 GiB; `VICTORY_TITLE_VRAM_MB` names the room instead (read once: `load`).
+    let asked_mb = std::env::var("VICTORY_TITLE_VRAM_MB")
         .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-    {
-        Some(mb) => {
-            let room = mb
-                .saturating_mul(1 << 20)
-                .min(reached.saturating_sub(CARD_KEPT_FOR_HOST_AT_LEAST))
-                .max(CARD_FOR_TITLE_AT_LEAST);
-            tracing::info!(
-                asked_mb = mb,
-                card_mb_for_title = room >> 20,
-                "unified memory: the card's room for title memory set by VICTORY_TITLE_VRAM_MB"
-            );
-            room
-        }
-        None => reached
-            .saturating_sub(CARD_KEPT_FOR_HOST)
-            .max(CARD_FOR_TITLE_AT_LEAST),
-    };
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    let room = title_vram_room(reached, asked_mb);
+    if let Some(mb) = asked_mb {
+        tracing::info!(
+            asked_mb = mb,
+            card_mb_for_title = room >> 20,
+            "unified memory: the card's room for title memory set by VICTORY_TITLE_VRAM_MB"
+        );
+    } else if reached <= CARD_PROPORTIONAL_CEIL {
+        tracing::info!(
+            reached_mb = reached >> 20,
+            card_mb_for_title = room >> 20,
+            "unified memory: the card's room for title memory scaled proportionally for <=14 GiB card"
+        );
+    }
     Some((kind as u32, room))
 }
 
@@ -837,7 +877,6 @@ fn get() -> Option<&'static Um> {
     UM.get_or_init(load).as_ref()
 }
 
-#[cfg(test)]
 pub(crate) fn active() -> bool {
     get().is_some()
 }
@@ -1073,11 +1112,7 @@ impl Um {
         let Some((_, room)) = self.vram else {
             return false;
         };
-        LIVE_VRAM
-            .load(Ordering::Relaxed)
-            .saturating_add(bytes)
-            .saturating_add(STATIC_CARD_HEADROOM)
-            <= room
+        static_card_fits(LIVE_VRAM.load(Ordering::Relaxed), bytes, room)
     }
 
     fn card_room(&self, bytes: u64) -> bool {
@@ -1274,6 +1309,11 @@ impl Um {
         };
         unsafe { (self.unmap2)(self.device, &info) == 0 }
     }
+}
+
+/// Whether our patched RADV driver (unified-memory extension) is active.
+pub(crate) fn available() -> bool {
+    get().is_some()
 }
 
 /// Whether the driver says its card runs the console's ray-tracing node test
@@ -1671,17 +1711,27 @@ fn map(id: u32, offset: u64, len: usize, at: usize, protection: u32) -> bool {
 fn forget(state: &mut State, at: usize, len: usize) -> Vec<(usize, Pool)> {
     let mut closed = Vec::new();
     let end = at + len;
-    let first = state
-        .views
-        .range(..=at)
-        .next_back()
-        .filter(|(base, view)| *base + view.0 > at)
-        .map(|(base, _)| *base);
-    let hit: Vec<usize> = first
-        .into_iter()
-        .chain(state.views.range(at + 1..end).map(|(base, _)| *base))
-        .collect();
-    for base in hit {
+    let (single, hit) = {
+        let first = state
+            .views
+            .range(..=at)
+            .next_back()
+            .filter(|(base, view)| *base + view.0 > at)
+            .map(|(base, _)| *base);
+        let mut rest = state.views.range(at + 1..end).map(|(base, _)| *base);
+        let second = rest.next();
+        let third = rest.next();
+        match (first, second, third) {
+            (None, None, _) => return closed,
+            (Some(b), None, _) => (Some(b), Vec::new()),
+            (None, Some(b), None) => (Some(b), Vec::new()),
+            (f, s, t) => {
+                let v: Vec<usize> = f.into_iter().chain(s).chain(t).chain(rest).collect();
+                (None, v)
+            }
+        }
+    };
+    for base in single.into_iter().chain(hit) {
         let Some((bytes, id, offset)) = state.views.remove(&base) else {
             continue;
         };
@@ -1820,7 +1870,7 @@ pub(crate) fn resident(at: usize, len: usize) -> bool {
 
 /// Unlike `dedicated_vram`, includes pages shared through another title alias.
 /// A span crossing pools can still be used directly when its whole GPU mirror exists.
-pub(crate) fn touches_card(at: usize, len: usize) -> bool {
+pub fn touches_card(at: usize, len: usize) -> bool {
     let a = at.max(VRAM_LOW.load(Ordering::Relaxed)).max(SPACE.0);
     let b = at
         .saturating_add(len)
@@ -2888,5 +2938,156 @@ mod tests {
         assert_eq!(lazy::unbind(at2, 2 * K64), Some(true));
         pool_gone(id2);
         assert!(!window_on_card(win2, K64));
+    }
+
+    /// Multi-threaded stress test for Wave 2 Item 2.3 (off-`um->lock` `PROT_NONE`
+    /// CPU unmaps and 64-stripe `va_stripes` concurrent `mmap`): hammers disjoint
+    /// 32 MiB stripes, an overlapping VA stripe, concurrent replica/collapse, and
+    /// concurrent non-replica RAM<->VRAM moves + `settle`, then checks CPU and GPU bytes.
+    #[test]
+    #[ignore = "on the card: run it by name with --ignored --nocapture"]
+    fn concurrent_striped_alias_map_unmap_and_moves() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+        let Some(um) = get() else {
+            eprintln!("no unified memory: RADV of setup.sh (VK_DRIVER_FILES) and an AMD card");
+            return;
+        };
+        assert!(um.paging(), "the driver does not move pages");
+
+        const PAGES: usize = 256; // 16 MiB pool: 0..128 replicated/collapsed, 128..256 moved
+        const STRIPE: usize = 32 << 20; // 32 MiB = 1 << RADV_AMDGPU_UM_VA_STRIPE_SHIFT
+        const WORKERS: usize = 4;
+        const ITERS: usize = 120;
+
+        let bytes = PAGES * K64;
+        let (id, window) = pool(bytes as u64, false, true).expect("16 MiB paged RAM pool");
+        // Reserve 5 x 32 MiB = 160 MiB: stripes 0..4 disjoint per worker, stripe 4 shared overlap.
+        let arena = title_range(5 * STRIPE);
+        span(arena, 5 * STRIPE);
+        fill(window, 0..PAGES, 41);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let ops = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+
+        // 4 workers: each owns a distinct 32 MiB stripe for map -> read/verify -> unmap
+        // on pages 0..128 (while mover replicates/collapses them), plus hammers a shared
+        // overlapping VA in stripe 4 (exercising va_stripes serialization).
+        for w in 0..WORKERS {
+            let stop = Arc::clone(&stop);
+            let ops = Arc::clone(&ops);
+            handles.push(std::thread::spawn(move || {
+                let my_base = arena + w * STRIPE;
+                let shared_base = arena + 4 * STRIPE;
+                for iter in 0..ITERS {
+                    let page = (w * 32 + iter) % 128;
+                    let va = my_base + (iter % 16) * K64;
+                    assert!(alias(id, (page * K64) as u64, K64, va), "worker {w} disjoint alias");
+                    let got = cpu(va, 0..1);
+                    assert_eq!(
+                        wrong(&got, page, 41),
+                        Vec::<usize>::new(),
+                        "worker {w} iter {iter} disjoint page {page}"
+                    );
+                    assert!(unalias(va, K64), "worker {w} disjoint unalias");
+
+                    // Overlapping VA stripe contention across workers (unmapped cleanly after).
+                    let overlap_va = shared_base + (iter % 2) * K64;
+                    let _ = alias(id, (page * K64) as u64, K64, overlap_va);
+                    let _ = unalias(overlap_va, K64);
+
+                    ops.fetch_add(1, Ordering::Relaxed);
+                }
+                stop.load(Ordering::Relaxed);
+            }));
+        }
+
+        // 5th thread: concurrently replicates/collapses pages 0..128 AND moves pages 128..256
+        // RAM <-> VRAM + settle() to exercise page_move_gen race detection and settle's va_rwlock(wr).
+        let mover_stop = Arc::clone(&stop);
+        let mover = std::thread::spawn(move || {
+            let mut rounds = 0usize;
+            while !mover_stop.load(Ordering::Relaxed) || rounds < 6 {
+                let rep_run = [[window as u64, 0, (128 * K64) as u64]];
+                assert!(um.replicate_runs(&rep_run), "mover replicate_runs");
+                assert!(
+                    um.collapse_runs(&[[window as u64, ((rounds % 8) * 16 * K64) as u64, (16 * K64) as u64]]),
+                    "mover collapse_runs"
+                );
+                let to_card = (rounds & 1) == 0;
+                assert!(
+                    um.place(window, (128 * K64) as u64, 128 * K64, to_card, true),
+                    "mover place {to_card}"
+                );
+                assert!(um.settle(), "mover settle");
+                rounds += 1;
+                if rounds >= 24 && mover_stop.load(Ordering::Relaxed) {
+                    break;
+                }
+            }
+            rounds
+        });
+
+        for h in handles {
+            h.join().expect("worker panicked");
+        }
+        stop.store(true, Ordering::Relaxed);
+        let mover_rounds = mover.join().expect("mover panicked");
+        assert!(um.settle(), "final settle");
+        let _ = unalias(arena + 4 * STRIPE, 2 * K64);
+
+        // Final full-pool CPU + GPU byte verification after concurrent storm.
+        assert!(alias(id, 0, bytes, arena), "final full alias");
+        assert_eq!(wrong(&cpu(window, 0..PAGES), 0, 41), Vec::<usize>::new(), "final window");
+        assert_eq!(wrong(&cpu(arena, 0..PAGES), 0, 41), Vec::<usize>::new(), "final title cpu");
+        assert_eq!(wrong(&card(arena, bytes), 0, 41), Vec::<usize>::new(), "final card read");
+        assert!(unalias(arena, bytes));
+        pool_gone(id);
+        println!(
+            "concurrent stripe stress: {} worker map/verify/unmap ops across {} stripes + {} move/replicate/settle rounds: PASS",
+            ops.load(Ordering::Relaxed),
+            WORKERS + 1,
+            mover_rounds
+        );
+    }
+
+    #[test]
+    fn title_vram_room_keeps_large_cards_identical() {
+        const GIB: u64 = 1 << 30;
+        // 16, 20 (RX 7900 XT), and 24 GiB cards keep the exact `reached - 12 GiB` rule.
+        assert_eq!(title_vram_room(16 * GIB, None), 4 * GIB);
+        assert_eq!(title_vram_room(20 * GIB, None), 8 * GIB);
+        assert_eq!(title_vram_room(24 * GIB, None), 12 * GIB);
+        assert_eq!(static_card_headroom(4 * GIB), STATIC_CARD_HEADROOM);
+        assert_eq!(static_card_headroom(8 * GIB), STATIC_CARD_HEADROOM);
+        assert_eq!(static_card_headroom(12 * GIB), STATIC_CARD_HEADROOM);
+        // Explicit override on a 20 GiB card remains unchanged.
+        assert_eq!(title_vram_room(20 * GIB, Some(10_240)), 10 * GIB);
+        assert_eq!(title_vram_room(20 * GIB, Some(20_000)), 16 * GIB);
+        assert_eq!(title_vram_room(20 * GIB, Some(512)), GIB);
+    }
+
+    #[test]
+    fn title_vram_room_scales_proportionally_for_8gb_card() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        // RX 7600M XT reachable BAR is 8,176 MiB; exact 8 GiB is 8,192 MiB.
+        let room_7600m = title_vram_room(8_176 * MIB, None);
+        assert_eq!(room_7600m, 2_555 * MIB);
+        assert_eq!(title_vram_room(8 * GIB, None), 2_560 * MIB);
+        assert_eq!(title_vram_room(12 * GIB, None), 3_840 * MIB);
+        // Bounded to [1 GiB, reached - 4 GiB].
+        assert_eq!(title_vram_room(4 * GIB, None), GIB);
+        // VICTORY_TITLE_VRAM_MB override still clamps to [1 GiB, reached - 4 GiB].
+        assert_eq!(title_vram_room(8_176 * MIB, Some(2_048)), 2_048 * MIB);
+        assert_eq!(title_vram_room(8_176 * MIB, Some(6_000)), 4_080 * MIB);
+        assert_eq!(title_vram_room(8_176 * MIB, Some(256)), GIB);
+        // Static headroom on 8 GB lets 5w (710 MiB) fit above 501 MiB live while
+        // keeping 1w (2,199 MiB) out of monolithic static VRAM.
+        assert!(static_card_fits(501 * MIB, 710 * MIB, room_7600m));
+        assert!(!static_card_fits(501 * MIB, 2_199 * MIB, room_7600m));
     }
 }

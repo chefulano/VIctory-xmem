@@ -99,6 +99,16 @@ if [[ -z "$TARGET" ]]; then
   fi
 fi
 TARGET="${TARGET/#\~/$HOME}"
+# Resolve symlinks and missing path components before checking the parents.
+resolved_target="$(realpath -m -- "$TARGET")" || die "cannot resolve $TARGET"
+ancestor="$(dirname -- "$resolved_target")"
+while :; do
+  if [[ -f "$ancestor/.victory-root" ]]; then
+    die "installation is inside another VIctory checkout ($ancestor). Choose a folder beside it, not inside it."
+  fi
+  [[ "$ancestor" != / ]] || break
+  ancestor="$(dirname -- "$ancestor")"
+done
 
 if [[ -d "$TARGET/.git" ]]; then
   echo "Found a checkout at $TARGET; updating it (git pull --ff-only)…"

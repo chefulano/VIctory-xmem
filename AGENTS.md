@@ -2,11 +2,22 @@
 
 Main line of `lobomfz/VIctory-xmem` (remote `origin`; personal fork `fork`). The work is frame rate and visual stability on one machine (RX 7900 XT 20 GB, 2560x1440): stable fps, more fps, less hitching.
 
-`main` is the primary line across `origin/main` and `fork/main` (RDNA 2, 3, and 4; built and measured on RX 7900 XT). The prior RDNA 4 branch is archived on `origin/old-main`; changes from it come in only by cherry-pick ("Other people's changes").
+**Branches (`origin` and `fork`):**
+- `main`: stable default branch (RDNA 2, 3, and 4; built and measured on RX 7900 XT). Pushing `launcher/**`, `install-launcher.sh`, or `.github/workflows/xmemlauncher-release.yml` to `main` also builds and publishes the `xmemlauncher-latest` Flatpak bundle.
+- `test`: playtesting and staging branch. Features, fixes, and candidate changes land here for CI verification and playtesting before promoting to `main`.
+- `unstable`: bleeding-edge community PR landing branch, branched off `main`. External PRs can land here without disrupting `main` or breaking other open PRs, and maintainers promote verified work forward (`unstable` → `test` → `main` or direct targeted cherry-picks/merges).
+- `origin/old-main`: archived prior RDNA 4 branch; changes from it come in only by cherry-pick ("Other people's changes").
 
 **Branch & publishing flow:**
-1. Work on a feature branch off `main` (push to `fork` as needed; keep work-in-progress off `origin`).
-2. Once offline checks and a measured run confirm it and the user approves, fast-forward `main` onto the feature branch and push `origin main` (and `fork main` while kept in sync).
+1. Work on a feature branch off `main` (or off `unstable` for bleeding-edge work). Push work-in-progress to `fork`; keep WIP branches off `origin`.
+2. Never force-push or delete `main`, `test`, or `unstable`.
+3. Verify offline checks and CI (`.github/workflows/ci.yml` runs `Linux checks & portable tests` and `Windows unit tests (MSVC)` on every PR and push to `main`, `test`, and `unstable`).
+4. Land candidate changes on `test` for playtesting / measured runs as needed; once confirmed and the user approves, fast-forward `main` onto the verified commit and push `origin main` (and sync `test`, `unstable`, and `fork` as requested).
+
+**GitHub branch rulesets (policy for the three release branches):**
+- `main`: block deletion, block force-push (`non_fast_forward`), and require CI status checks (`Linux checks & portable tests`, `Windows unit tests (MSVC)`) with non-strict branch freshness (`strict_required_status_checks_policy: false` so open PRs do not need constant rebasing; commits already green on `test` fast-forward cleanly onto `main`). Repository Admin bypass only.
+- `test`: block deletion and block force-push (`non_fast_forward`); CI runs as an informational check so candidate commits run the full suite before promoting to `main`. Repository Admin bypass only.
+- `unstable`: block deletion and block force-push (`non_fast_forward`); CI runs as an informational check so community PRs can land and iterate freely without breaking existing PRs. Repository Admin bypass only.
 
 ## Start here
 
@@ -43,13 +54,11 @@ RADV's pipeline cache key is pinned (`RADV_BUILD_ID` in `setup.sh`): a Mesa rebu
 Tests run on the host under Wine: `source ./env.sh`, `WINEDLLOVERRIDES` as `run.sh` sets it, inside `systemd-run --user --scope -p MemoryMax=20G`:
 
 ```
-"$WINE_BIN" target/x86_64-pc-windows-msvc/release/deps/victory_gpu-*.exe --test-threads=1 --skip descriptor::tests::views_die_with_their_resource
+"$WINE_BIN" target/x86_64-pc-windows-msvc/release/deps/victory_gpu-*.exe --test-threads=1
 ```
 
-- The skipped test ends the whole run (it hands in a made-up resource address).
-- Known failures; a change is fine when the failing set is exactly these:
-  - `victory-gpu`, 6: the two `indirect::tests::host_list_*`, four in `watch`.
-  - `victory-hle`, 5: three in `gameinput::tests`, `net::tests::only_loopback_is_reachable`, `xgamesave::tests::a_kept_blob_past_the_link_limit_is_copied`.
+- Expected failures: **0** across `victory-gpu`, `victory-hle`, and `victory-loader` under Wine (Wine-only OS limits in `watch` placeholder queries and `xgamesave` NTFS 1024-link limits are detected and skipped cleanly on Wine, while still running in full on Windows CI).
+- GitHub Actions CI (`.github/workflows/ci.yml`) runs on every pull request and push targeting `main`, `test`, and `unstable`: `Linux checks & portable tests` (shell syntax, `tools/test-*.sh`, `launcher/tests`, and portable Rust crates) plus `Windows unit tests (MSVC)` (`victory-loader`, `victory-hle`, `victory-gpu`, and `victory` bins on `windows-latest`).
 - The card test, after any change to page moves or to the RADV patch: `um::tests::pages_move_between_ram_and_card_with_their_bytes --ignored --nocapture --test-threads=1`.
 - A baseline of another commit is built in a detached `git worktree` beside the repository, with `deps` linked into it, and removed after (the link first). The main checkout stays on the branch under test. The baseline is the commit before every batch in question; until it has run, report a failure as "not from this change", and as known only once the baseline shows it.
 
@@ -99,6 +108,7 @@ The trace needs the user's sudo: `sudo ./local/perf/wine-trace.sh --check`, then
 - `.claude/session-summary.md`: overwrite its "Latest session" at the end of the session, in the session's last commit. Keep it short: the figures and the reasoning belong in the record.
 - `.claude/memory/corrections.tsv`: when the user or a review corrects how the work was done, append one line (date, what went wrong, the correction and where it is now written down), and write the rule into this file.
 - A new switch gets a row in `README.md`, and one in `run.conf.default` if the `F1` menu is to show it.
+- First-party sibling repositories maintained by the same authors are not third-party: keep existing entries in `THIRD-PARTY.md` as they are, do not add new entries for them, and do not cite them or their PR numbers in docs or commit messages.
 
 ## Commits
 

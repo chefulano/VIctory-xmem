@@ -167,6 +167,21 @@ fn book() -> Option<&'static Recorder> {
 
 /// The title created a pipeline.
 pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&GraphicsState>) {
+    note_entry(key, shaders, graphics, false);
+}
+
+/// A draw used the quad sample mask variant of a graphics pipeline: record it
+/// with marker `2` so `victory warm` precompiles its `.pso` on future builds.
+pub(super) fn note_quad(key: &str, shaders: &[Arc<Shader>], graphics: &GraphicsState) {
+    note_entry(key, shaders, Some(graphics), true);
+}
+
+fn note_entry(
+    key: &str,
+    shaders: &[Arc<Shader>],
+    graphics: Option<&GraphicsState>,
+    quad_masked: bool,
+) {
     let Some(recorder) = book() else { return };
     let mut id = [0u8; 16];
     for (at, b) in id.iter_mut().enumerate() {
@@ -195,7 +210,12 @@ pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&Graphic
             new.extend(&s.container);
         }
     }
-    entry.push(u8::from(graphics.is_some()));
+    let marker = match (graphics.is_some(), quad_masked) {
+        (false, _) => 0u8,
+        (true, false) => 1u8,
+        (true, true) => 2u8,
+    };
+    entry.push(marker);
     if let Some(g) = graphics {
         g.put(&mut entry);
     }
@@ -394,6 +414,8 @@ pub fn warm_catalog(dir: &Path) -> (Vec<String>, HashSet<usize>) {
                 .any(|shader| {
                     victory_shader::emit::shadow_mask::applies_to_hash(&shader[1..])
                         || victory_shader::emit::write_pages::applies_to_hash(&shader[1..])
+                        || victory_shader::emit::cascade_tiles::applies_to_hash(&shader[1..])
+                        || victory_shader::emit::hwrt_callbacks::applies_to_hash(&shader[1..])
                 })
         {
             revised.insert(n);
@@ -474,8 +496,16 @@ pub fn seed_passes(dir: &Path) -> std::io::Result<()> {
     let Some(recorder) = book() else {
         return Err(std::io::Error::other("no local pipeline catalogue"));
     };
+    let early: HashSet<String> = std::fs::read_to_string(dir.join("early-pipelines.txt"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.len() == 32)
+        .map(str::to_owned)
+        .collect();
     let mut book = recorder.book.lock().unwrap_or_else(|e| e.into_inner());
     let mut count = 0;
+    let mut quad_count = 0;
     walk_pipelines(dir, |_, e| {
         let Some(&stages) = e.get(16) else {
             return;
@@ -483,6 +513,29 @@ pub fn seed_passes(dir: &Path) -> std::io::Result<()> {
         let at = 17 + usize::from(stages) * 33;
         if e.get(at) != Some(&1) {
             return;
+        }
+        // Seed any previously used quad-mask variant whose base pipeline is
+        // already in `known-pipelines.bin` so `victory warm` precompiles it.
+        if !early.is_empty() && e.len() >= 16 {
+            let base_key: String = e[..16].iter().map(|b| format!("{b:02x}")).collect();
+            let qk = super::make::quad_key(&base_key);
+            if early.contains(&qk) {
+                let mut qid = [0u8; 16];
+                for (i, b) in qid.iter_mut().enumerate() {
+                    *b = u8::from_str_radix(&qk[2 * i..2 * i + 2], 16).unwrap_or(0);
+                }
+                if book.keys.insert(qid) {
+                    let mut bytes = Vec::with_capacity(e.len());
+                    bytes.extend_from_slice(&qid);
+                    bytes.extend_from_slice(&e[16..at]);
+                    bytes.push(2);
+                    bytes.extend_from_slice(&e[at + 1..]);
+                    book.new[1].extend((bytes.len() as u32).to_le_bytes());
+                    book.new[1].extend(bytes);
+                    book.added += 1;
+                    quad_count += 1;
+                }
+            }
         }
         let mesh_pixel = stages == 2 && e[17] == 7 && e[50] == 1;
         let Some(v) = GraphicsState::get(&e[at + 1..])
@@ -514,14 +567,33 @@ pub fn seed_passes(dir: &Path) -> std::io::Result<()> {
         count += 1;
     });
     drop(book);
-    if count != 0 {
+    if count != 0 || quad_count != 0 {
         flush();
-        println!("{count} streamed material passes discovered before starting the game");
+        if count != 0 {
+            println!("{count} streamed material passes discovered before starting the game");
+        }
+        if quad_count != 0 {
+            println!("{quad_count} used quad-mask passes discovered before starting the game");
+        }
     }
     Ok(())
 }
 
-pub fn repair_shaders(dir: &Path) -> std::io::Result<()> {
+/// Worker thread count for [`repair_shaders`]: explicit `--jobs`, else
+/// `VICTORY_WARM_JOBS`, else logical CPUs (clamped to `1..=16`).
+///
+/// Unlike [`super::prepared::jobs`] (which budgets 768 MiB per child pipeline
+/// compiler process and can collapse to 1 inside `systemd-run -p MemoryMax=...`
+/// cgroups), shader translation runs on lightweight in-process threads.
+fn repair_workers_from(jobs: Option<usize>, env_jobs: Option<&str>, cpus: usize) -> usize {
+    let explicit = jobs.or_else(|| env_jobs.and_then(|v| v.trim().parse::<usize>().ok()));
+    match explicit {
+        Some(n) => n.clamp(1, 64),
+        None => cpus.clamp(1, 16),
+    }
+}
+
+pub fn repair_shaders(dir: &Path, jobs: Option<usize>) -> std::io::Result<()> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let build = crate::shader_cache::translation();
     let data = std::fs::read(dir.join(SHADERS))?;
@@ -542,8 +614,14 @@ pub fn repair_shaders(dir: &Path) -> std::io::Result<()> {
     let next = AtomicUsize::new(0);
     let repaired = AtomicUsize::new(0);
     let skipped = AtomicUsize::new(0);
+    let env_jobs = std::env::var("VICTORY_WARM_JOBS").ok();
+    let cpus = std::thread::available_parallelism().map_or(2, |n| n.get());
+    let threads = repair_workers_from(jobs, env_jobs.as_deref(), cpus).min(ranges.len());
+    if threads == 0 {
+        return Ok(());
+    }
     std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..super::prepared::jobs().min(ranges.len()))
+        let workers: Vec<_> = (0..threads)
             .map(|_| {
                 scope.spawn(|| -> std::io::Result<()> {
                     while let Some(bytes) = ranges.get(next.fetch_add(1, Ordering::Relaxed)) {
@@ -590,6 +668,16 @@ pub fn prepare_start() -> std::io::Result<()> {
     Ok(())
 }
 
+/// Bundled seed list of early-used pipeline keys (boot + title + downtown).
+pub fn seed_early_text() -> &'static str {
+    super::library::SEED_EARLY
+}
+
+/// Starts the low-priority background `.pso` preloader for live gameplay runs.
+pub fn start_preload() {
+    super::prepared::start_preload();
+}
+
 // Bump when lowering an unchanged graphics recipe or shader binding layout
 // would produce a different D3D12 pipeline descriptor/root signature. A
 // renderer rebuild, display size and logging are not native PSO inputs.
@@ -612,6 +700,7 @@ pub fn fingerprint() -> String {
             u8::from(true),
             u8::from(victory_shader::emit::ray_probe::enabled()),
             u8::from(true),
+            u8::from(super::host::preclamped_heap_enabled()),
         ]);
     }
     h.finalize().to_hex()[..16].to_owned()
@@ -665,7 +754,7 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
         let key: String = entry.iter().take(16).map(|b| format!("{b:02x}")).collect();
         let made = super::prepared::with(&key, || {
             parse(entry, &mut read)
-                .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref(), false))
+                .and_then(|(shaders, g, quad)| HostPipeline::new(&shaders, g.as_deref(), quad))
         })
         .is_some();
         each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
@@ -676,7 +765,7 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
 fn parse(
     entry: &[u8],
     read: &mut impl FnMut(&[u8; 32]) -> Option<Vec<u8>>,
-) -> Option<(Vec<Arc<Shader>>, Option<Box<GraphicsState>>)> {
+) -> Option<(Vec<Arc<Shader>>, Option<Box<GraphicsState>>, bool)> {
     let mut rest = entry.get(16..)?;
     let (&count, after) = rest.split_first()?;
     rest = after;
@@ -692,11 +781,13 @@ fn parse(
         ));
     }
     let (&graphics, rest) = rest.split_first()?;
-    let g = match graphics {
-        0 => None,
-        _ => Some(Box::new(GraphicsState::get(rest)?)),
+    let (g, quad) = match graphics {
+        0 => (None, false),
+        1 => (Some(Box::new(GraphicsState::get(rest)?)), false),
+        2 => (Some(Box::new(GraphicsState::get(rest)?)), true),
+        _ => return None,
     };
-    Some((shaders, g))
+    Some((shaders, g, quad))
 }
 
 /// Calls `$f` with each number of a graphics state but its input elements',
@@ -956,5 +1047,38 @@ mod tests {
         assert_eq!(back.describe(), g.describe());
         assert!(GraphicsState::get(&bytes[..bytes.len() - 1]).is_none());
         assert!(GraphicsState::get(&bytes[..9]).is_none());
+    }
+
+    #[test]
+    fn parse_distinguishes_compute_graphics_and_quad_masked_entries() {
+        let g = GraphicsState::default();
+        let mut g_bytes = Vec::new();
+        g.put(&mut g_bytes);
+        for (marker, want_g, want_quad) in [(0u8, false, false), (1u8, true, false), (2u8, true, true)] {
+            let mut entry = vec![0xAA; 16];
+            entry.push(0); // 0 shaders
+            entry.push(marker);
+            if want_g {
+                entry.extend_from_slice(&g_bytes);
+            }
+            let (_, parsed_g, quad) = parse(&entry, &mut |_| None).expect("parses");
+            assert_eq!(parsed_g.is_some(), want_g);
+            assert_eq!(quad, want_quad);
+        }
+    }
+
+    #[test]
+    fn repair_workers_honors_jobs_then_env_then_cpus() {
+        // Explicit --jobs wins over VICTORY_WARM_JOBS and CPU count.
+        assert_eq!(repair_workers_from(Some(8), Some("2"), 16), 8);
+        assert_eq!(repair_workers_from(Some(0), None, 16), 1);
+        assert_eq!(repair_workers_from(Some(128), None, 16), 64);
+        // VICTORY_WARM_JOBS used when --jobs is omitted.
+        assert_eq!(repair_workers_from(None, Some(" 6 "), 16), 6);
+        assert_eq!(repair_workers_from(None, Some("bad"), 12), 12);
+        // Default uses logical CPUs clamped to 1..=16 (not the 768 MiB/proc RAM cap).
+        assert_eq!(repair_workers_from(None, None, 16), 16);
+        assert_eq!(repair_workers_from(None, None, 32), 16);
+        assert_eq!(repair_workers_from(None, None, 0), 1);
     }
 }

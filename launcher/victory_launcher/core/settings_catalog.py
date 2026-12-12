@@ -30,7 +30,7 @@ GROUP_ORDER: tuple[str, ...] = (
 
 GROUP_DESCRIPTIONS: dict[str, str] = {
     "Essential": "The core settings most players adjust first: resolution, quality preset, frame pacing, and ray tracing.",
-    "Upscaling & Display": "FSR 4 upscaling, frame generation, HDR output, and fullscreen display options.",
+    "Upscaling & Display": "FSR 4 upscaling, frame generation, HDR10 output, native Wayland, VRR present mode, and fullscreen display options.",
     "Graphics & Detail": "Draw distance, shadows, foliage, and volumetric lighting controls to tune FPS vs. visual detail.",
     "Visual Fixes": "Optional shader and lighting workarounds for specific visual glitches (some trigger a shader re-warm).",
     "Performance & Memory": "CPU thread scheduling, VRAM/RAM management, texture streaming, and pipeline preparation tuning.",
@@ -51,6 +51,7 @@ class SettingMeta:
     default_label: str = "Default"
     impacts: tuple[str, ...] = ()
     rewarms_pipelines: bool = False
+    warning: str = ""
     kind: str = "choice"  # "choice", "path", "text"
 
     def __post_init__(self) -> None:
@@ -74,6 +75,7 @@ class DisplaySetting:
     impacts: tuple[str, ...]
     rewarms_pipelines: bool
     kind: str
+    warning: str = ""
 
     def label_for(self, value: str | None) -> str:
         """Return the full descriptive human-friendly label (used in dropdown popovers)."""
@@ -123,13 +125,21 @@ class DisplaySetting:
 
 _CURATED: dict[str, SettingMeta] = {
     # --- Essential ---
+    "PROTON": SettingMeta(
+        key="PROTON",
+        title="Preferred Proton Folder (blank = auto)",
+        group="Essential",
+        summary="Optional absolute host path to a Proton installation containing files/bin/wine. Clear to restore automatic detection. Use the same runtime for setup and play.",
+        default_label="Default (Auto)",
+        kind="text",
+    ),
     "VICTORY_PRESET": SettingMeta(
         key="VICTORY_PRESET",
         title="Quality Preset",
         group="Essential",
         summary=(
             "Applies a balanced bundle of graphics, shadow, and draw-distance settings from presets/*.conf. "
-            "Individual settings you pick below override the preset."
+            "Picking a named preset resets those settings; editing any of them switches to Custom and keeps your overrides."
         ),
         default_label="Default (Game's native console settings)",
         choice_labels={
@@ -138,6 +148,7 @@ _CURATED: dict[str, SettingMeta] = {
             "medium": "Medium — Balanced visuals, full textures, RT off (12–16 GB GPUs)",
             "high": "High — Crisp shadows & detail, FSR Quality, RT off (16 GB+ GPUs)",
             "ultra": "Ultra — Full console detail + ray tracing on, FSR Balanced (16–20 GB+)",
+            "custom": "Custom — Your own materialized preset & individual overrides",
         },
         impacts=("FPS: High", "VRAM: High"),
     ),
@@ -190,8 +201,8 @@ _CURATED: dict[str, SettingMeta] = {
         title="Ray Tracing",
         group="Essential",
         summary=(
-            "Enables hardware-accelerated ray-traced lighting and reflections (~34 fps avg at 1440p FSR Balanced "
-            "on RX 7900 XT). Turning this OFF boosts FPS (~40+ fps) and saves ~1–2 GB of VRAM."
+            "Enables ray-traced lighting and reflections (runs on GPU RT cores via DXR 1.1 by default, "
+            "~44 fps avg at 1440p FSR Quality on RX 7900 XT). Turning this OFF boosts FPS and saves ~1–2 GB of VRAM."
         ),
         default_label="Default (On — Ray tracing enabled)",
         choice_labels={
@@ -199,6 +210,23 @@ _CURATED: dict[str, SettingMeta] = {
             "1": "On — Ray-traced reflections & global illumination",
         },
         impacts=("FPS: High", "Visuals: High", "VRAM: Medium"),
+    ),
+    "VICTORY_HW_RT": SettingMeta(
+        key="VICTORY_HW_RT",
+        title="Hardware Ray Tracing (DXR 1.1)",
+        group="Essential",
+        summary=(
+            "Default RT backend: runs ray-tracing queries directly on your GPU's RT cores via DXR 1.1 for ~20% higher FPS "
+            "with RT on. Automatically falls back to software RT on GPUs without DXR 1.1; set Off to force software RT fallback. "
+            "Switching between Hardware and Software RT needs shaders + pipeline warming once for that mode."
+        ),
+        default_label="Default (On — Hardware RT)",
+        choice_labels={
+            "0": "Off — Software RT fallback (needs software shaders + warm)",
+            "1": "On — DXR 1.1 hardware RT (default)",
+        },
+        impacts=("FPS: Higher with RT", "Re-warms if changed"),
+        rewarms_pipelines=True,
     ),
     "VICTORY_FRAME_INTERVAL_MS": SettingMeta(
         key="VICTORY_FRAME_INTERVAL_MS",
@@ -264,22 +292,54 @@ _CURATED: dict[str, SettingMeta] = {
         default_label="Default (Off)",
         choice_labels={"0": "Off", "1": "On — Route game's upscaler to FSR 4"},
     ),
+    "VICTORY_XESS": SettingMeta(
+        key="VICTORY_XESS",
+        title="Intel XeSS Upscaling",
+        group="Upscaling & Display",
+        summary=(
+            "Renders the 3D scene at a scaled resolution and upscales it with Intel XeSS Super Resolution "
+            "(DP4a kernels on AMD RDNA 2/3/4, Intel Arc, and NVIDIA). Requires './setup.sh xess' once; "
+            "overrides FSR 4 when enabled."
+        ),
+        default_label="Default (Off)",
+        choice_labels={
+            "aa": "Native AA — Full resolution anti-aliasing (1.0×)",
+            "ultra-quality": "Ultra Quality — Highest detail upscaling (1.3×)",
+            "quality": "Quality — Sharp image with solid FPS boost (1.5×)",
+            "balanced": "Balanced — Good balance of sharpness and FPS (1.7×)",
+            "performance": "Performance — Higher FPS, softer fine detail (2.0×)",
+        },
+        impacts=("FPS: High", "Requires ./setup.sh xess"),
+    ),
+    "VICTORY_XESS_HOST": SettingMeta(
+        key="VICTORY_XESS_HOST",
+        title="Use Intel XeSS for Built-in Upscaler",
+        group="Upscaling & Display",
+        summary=(
+            "Replaces the game's built-in console upscaler with Intel XeSS at the game's own internal sizes "
+            "(works on Series S 720p -> 1080p too; requires './setup.sh xess')."
+        ),
+        default_label="Default (Off)",
+        choice_labels={"0": "Off", "1": "On — Route game's upscaler to XeSS"},
+        impacts=("Requires ./setup.sh xess",),
+    ),
     "VICTORY_RENDER_SCALE": SettingMeta(
         key="VICTORY_RENDER_SCALE",
         title="Built-in Render Scale (Native Resolution)",
         group="Upscaling & Display",
         summary=(
             "Sets the internal render scale for the game's built-in console upscaler on Series X when "
-            "FSR 4 Upscaling is Off. Unset uses the console default (2/3, e.g. 1706×960 for 1440p); "
-            "set to 1.0 for true native output resolution with no upscaling."
+            "FSR 4 Upscaling is Off. Unset uses the console default (2/3, e.g. 1706×960 for 1440p, "
+            "2560×1440 for 4K); 1.0 renders true native. At 4K (3840×2160), scales above 0.67 "
+            "automatically expand Pool 2 and transient page budgets (recommended: 16 GiB+ VRAM)."
         ),
         default_label="Default (2/3 — Console built-in upscaler)",
         choice_labels={
             "0.5": "0.50 (50%) — Half resolution",
             "0.67": "0.67 (67%) — Default console 2/3 scale",
-            "0.75": "0.75 (75%) — Higher internal resolution",
-            "0.85": "0.85 (85%) — Near-native resolution",
-            "1.0": "1.00 (100%) — True native resolution (no upscaling)",
+            "0.75": "0.75 (75%) — Higher internal resolution (auto-expands pools at 4K)",
+            "0.85": "0.85 (85%) — Near-native resolution (auto-expands pools at 4K)",
+            "1.0": "1.00 (100%) — True native resolution (16 GiB+ VRAM recommended at 4K)",
         },
         impacts=("FPS: High", "Requires FSR 4 Upscaling = Off"),
     ),
@@ -322,10 +382,10 @@ _CURATED: dict[str, SettingMeta] = {
             "Set to On (3840×2160) when playing below 4K (1440p, 1080p with FSR, 720p) so menus "
             "and HUD scale properly, and whenever Frame Generation is enabled."
         ),
-        default_label="Default (Off — only 1080p without FSR; pick On below 4K)",
+        default_label="Default (Auto at 1440p play and 1080p without FSR)",
         choice_labels={
             "3840x2160": "On (3840×2160) — Separate 4K HUD layer (recommended below 4K & for Frame Gen)",
-            "0": "Force Off — Disable even at 1080p without FSR",
+            "0": "Force Off — Disable automatic UI plane",
         },
     ),
     "VICTORY_FULLSCREEN_RES": SettingMeta(
@@ -355,17 +415,24 @@ _CURATED: dict[str, SettingMeta] = {
         title="HDR10 Output",
         group="Upscaling & Display",
         summary=(
-            "Outputs HDR10 (PQ/BT.2020) when running on an HDR-capable display and HDR compositor surface "
-            "(such as gamescope --hdr-enabled). Falls back to SDR if the display does not accept HDR."
+            "Enables HDR10 (ST.2084 PQ, BT.2020) presentation including 4K SDR HUD compositing at 203-nit "
+            "reference white. Requires an HDR-enabled display with Native Wayland (VICTORY_WAYLAND=1) or "
+            "Gamescope (--hdr-enabled); without an HDR surface it falls back to SDR."
         ),
         default_label="Default (Off — SDR)",
-        choice_labels={"0": "Off — Standard SDR", "1": "On — HDR10 output"},
+        choice_labels={
+            "0": "Off — Standard SDR",
+            "1": "On — HDR10 (Wayland HDR or Gamescope HDR)",
+        },
+        impacts=("Requires HDR display",),
     ),
     "VICTORY_HDR_NITS": SettingMeta(
         key="VICTORY_HDR_NITS",
         title="HDR Peak Brightness",
         group="Upscaling & Display",
-        summary="Peak brightness (in nits) reported to the game's HDR tone mapper when HDR10 Output is enabled.",
+        summary=(
+            "Peak brightness (in nits) reported to the game's HDR tone mapper when HDR10 Output is enabled."
+        ),
         default_label="Default (1000 nits)",
         choice_labels={
             "400": "400 nits (DisplayHDR 400)",
@@ -375,6 +442,62 @@ _CURATED: dict[str, SettingMeta] = {
             "1500": "1500 nits (High-brightness HDR)",
             "2000": "2000 nits (Peak HDR)",
         },
+    ),
+    "VICTORY_WAYLAND": SettingMeta(
+        key="VICTORY_WAYLAND",
+        title="Native Wayland Driver",
+        group="Upscaling & Display",
+        summary=(
+            "Uses Wine's native Wayland driver (winewayland.drv) instead of XWayland for direct Wayland VRR "
+            "and desktop HDR10 without Gamescope. Requires a Wayland session and Proton with Wayland support "
+            "(e.g. GE-Proton). Skipped automatically inside Gamescope unless --expose-wayland is active."
+        ),
+        default_label="Default (Off — X11 / XWayland)",
+        choice_labels={
+            "0": "Off — Standard X11 / XWayland",
+            "1": "On — Native Wayland (VRR & HDR)",
+        },
+        impacts=("Direct VRR & HDR",),
+    ),
+    "VICTORY_WAYLAND_MONITOR": SettingMeta(
+        key="VICTORY_WAYLAND_MONITOR",
+        title="Wayland Primary Monitor",
+        group="Upscaling & Display",
+        summary=(
+            "Optional display connector pinned as the primary monitor when Native Wayland is enabled "
+            "(e.g. DP-1 or HDMI-1). Leave at Default / Auto for automatic selection."
+        ),
+        default_label="Default (Auto)",
+        choice_labels={
+            "auto": "Auto — Compositor / driver default",
+            "DP-1": "DP-1 — DisplayPort 1",
+            "DP-2": "DP-2 — DisplayPort 2",
+            "DP-3": "DP-3 — DisplayPort 3",
+            "HDMI-1": "HDMI-1 — GNOME / Wayland HDMI 1",
+            "HDMI-A-1": "HDMI-A-1 — DRM / wlroots HDMI 1",
+            "HDMI-2": "HDMI-2 — HDMI 2",
+            "eDP-1": "eDP-1 — Built-in laptop display",
+        },
+    ),
+    "VICTORY_PRESENT_MODE": SettingMeta(
+        key="VICTORY_PRESENT_MODE",
+        title="VRR & Swapchain Present Mode",
+        group="Upscaling & Display",
+        summary=(
+            "Controls vkd3d-proton's Vulkan swapchain present mode. Auto / Mailbox is recommended for VRR "
+            "(avoids compositor present-wait stalls); FIFO enforces strict 1:1 VSync capped at refresh rate; "
+            "Immediate allows tearing where supported."
+        ),
+        default_label="Default (Auto — MAILBOX for VRR)",
+        choice_labels={
+            "auto": "Auto — Driver default (MAILBOX for VRR)",
+            "mailbox": "Mailbox — Low latency, tear-free, VRR friendly",
+            "fifo": "FIFO — Strict VSync / refresh-rate cap",
+            "immediate": "Immediate — Lowest latency, allows tearing",
+            "fifo_relaxed": "FIFO Relaxed — VSync, tears below refresh",
+            "fifo_latest_ready": "FIFO Latest Ready — Latest frame at scanout",
+        },
+        impacts=("VRR / frame pacing",),
     ),
     # --- Graphics & Detail ---
     "VICTORY_LOD_SCALE": SettingMeta(
@@ -531,25 +654,65 @@ _CURATED: dict[str, SettingMeta] = {
         key="VICTORY_TREE_QUALITY",
         title="Tree Detail Quality",
         group="Graphics & Detail",
-        summary="Controls tree geometry detail levels across distances.",
-        default_label="Default (Game default)",
-        choice_labels={"0": "Low (0)", "1": "Medium (1)", "2": "High (2)", "3": "Ultra (3)"},
+        summary=(
+            "Controls tree LOD quality and 3D-to-impostor switch distance. "
+            "Defaults to Ultra (3) on Series X to cut roadside tree popping; Series S stays stock."
+        ),
+        default_label="Default (Ultra on Series X)",
+        choice_labels={
+            "0": "Low (0)",
+            "1": "Medium (1)",
+            "2": "High (2)",
+            "3": "Ultra (3)",
+            "title": "Stock (title default)",
+        },
+    ),
+    "VICTORY_TREE_DIST_SCALE": SettingMeta(
+        key="VICTORY_TREE_DIST_SCALE",
+        title="Tree 3D Distance Scale",
+        group="Graphics & Detail",
+        summary=(
+            "Direct multiplier for the tree 3D mesh to octahedral impostor switch distance (0.25–4.0). "
+            "Higher values keep full 3D trees farther away before switching to impostors."
+        ),
+        default_label="Default (Auto — from quality)",
+        choice_labels={
+            "0.5": "0.5× — Very close",
+            "1.0": "1.0× — Stock Medium",
+            "1.5": "1.5× — High",
+            "2.0": "2.0× — Ultra",
+            "2.5": "2.5× — Extended",
+            "3.0": "3.0× — Far",
+            "4.0": "4.0× — Maximum",
+        },
     ),
     "VICTORY_TREE_TESS": SettingMeta(
         key="VICTORY_TREE_TESS",
         title="Tree Tessellation",
         group="Graphics & Detail",
-        summary="Turn off curved tessellation on tree trunks and branches for extra geometry speed.",
-        default_label="Default (On)",
-        choice_labels={"0": "Off — No tree tessellation"},
+        summary="Controls curved tessellation on tree trunks and branches. Stock Series X ships with this off.",
+        default_label="Default (Game default — Off)",
+        choice_labels={
+            "0": "Off (0) — No tree tessellation",
+            "1": "On (1) — Enable tessellation",
+        },
     ),
     "VICTORY_FOLIAGE_TIER": SettingMeta(
         key="VICTORY_FOLIAGE_TIER",
-        title="Foliage Draw Distance",
+        title="Foliage & Impostor Tier",
         group="Graphics & Detail",
-        summary="Lower the foliage distance tier to draw less distant grass and bushes.",
-        default_label="Default (Game default)",
-        choice_labels={"0": "Low — Shorter foliage range"},
+        summary=(
+            "Controls foliage draw distance and octahedral tree impostor sharpness. "
+            "Defaults to Ultra (3) on Series X to unlock the sharpest impostor mip tier; Series S stays stock."
+        ),
+        default_label="Default (Ultra on Series X)",
+        choice_labels={
+            "0": "Low (0)",
+            "1": "Medium (1)",
+            "2": "High (2)",
+            "3": "Ultra (3)",
+            "title": "Stock (title default)",
+        },
     ),
     "VICTORY_TESS_LOW": SettingMeta(
         key="VICTORY_TESS_LOW",
@@ -633,6 +796,23 @@ _CURATED: dict[str, SettingMeta] = {
         impacts=("Re-warms pipelines",),
         rewarms_pipelines=True,
     ),
+    "VICTORY_WEATHER": SettingMeta(
+        key="VICTORY_WEATHER",
+        title="Weather",
+        group="Visual Fixes",
+        summary=(
+            "Game leaves the title untouched. Fix repairs the title's 3 weather schedule bugs in place while "
+            "preserving seasons and story (recommended). Varied overrides the schedule to cycle every weather "
+            "type on the game clock. Requires restart; ignored during benchmark runs and routes."
+        ),
+        default_label="Game (stock)",
+        choice_labels={
+            "game": "Game (stock)",
+            "fix": "Schedule Fix (seasons & story intact)",
+            "varied": "Varied (all weather types)",
+        },
+        impacts=("Restart required",),
+    ),
     "VICTORY_KILL_CONTINUE": SettingMeta(
         key="VICTORY_KILL_CONTINUE",
         title="Fix Frosted-Glass Lines",
@@ -646,18 +826,55 @@ _CURATED: dict[str, SettingMeta] = {
         impacts=("Re-warms pipelines",),
         rewarms_pipelines=True,
     ),
+    "VICTORY_VRS": SettingMeta(
+        key="VICTORY_VRS",
+        title="Hardware Variable Rate Shading",
+        group="Performance & Memory",
+        summary=(
+            "Opt-in hardware Variable Rate Shading (D3D12 Tier 1/2 RSSetShadingRate) for fragment-bound GPUs. "
+            "UI, MSAA, quad-mask, screen passes, and unsafe pixel shaders always remain at 1×1."
+        ),
+        default_label="Default (Off — 1×1)",
+        choice_labels={
+            "off": "Off — 1×1 shading (default)",
+            "native": "Native — Honor title VRS calls only",
+            "opaque_1x2": "Opaque 1×2 — Safe opaque draws at 1×2",
+            "opaque_2x1": "Opaque 2×1 — Safe opaque draws at 2×1",
+            "blended": "Blended 2×2 — Safe blended draws at 2×2",
+            "opaque_1x2_blended_1x2": "Opaque 1×2 + Blend 1×2 — Both at 1×2",
+            "opaque_1x2_blended_2x2": "Opaque 1×2 + Blend 2×2 — Opaque 1×2, blended 2×2",
+            "force_opaque_2x2": "Opaque 2×2 — Safe opaque draws at 2×2",
+            "force_opaque_2x2_blended_2x2": "Opaque 2×2 + Blend 2×2 — Both at 2×2",
+        },
+        impacts=("FPS: Higher when pixel-bound",),
+    ),
     # --- Performance & Memory ---
+    "VICTORY_DETILE_AVX2": SettingMeta(
+        key="VICTORY_DETILE_AVX2",
+        title="AVX2 BCn Texture Detiling",
+        group="Performance & Memory",
+        summary=(
+            "Uses the opt-in zero-allocation AVX2 64 KiB BCn texture detiler instead of the legacy detile path. "
+            "Off by default to avoid regressions on high-end HWRT rigs; useful on low-power or CPU-limited systems."
+        ),
+        default_label="Default (Off — Legacy detile)",
+        choice_labels={
+            "0": "Off — Legacy texture detiler (default)",
+            "1": "On — Zero-alloc AVX2 64 KiB BCn detiler",
+        },
+        impacts=("CPU texture streaming",),
+    ),
     "VICTORY_CROSS_QUEUE_JOIN": SettingMeta(
         key="VICTORY_CROSS_QUEUE_JOIN",
         title="Cross-Queue Submission Joining",
         group="Performance & Memory",
         summary=(
             "Combines ready Direct and Compute GPU submissions into fewer driver calls. Helps significantly on "
-            "RX 7900 XT + 7800X3D, but can severely hurt FPS on Ryzen 5800X3D or AMD RDNA 4 (RX 9000) — turn OFF there."
+            "RX 7900 XT + 7800X3D, but can severely hurt FPS on 6-core CPUs, Ryzen 5800X3D, or AMD RDNA 4 (RX 9000) — turn OFF there."
         ),
-        default_label="Default (On — Best for RDNA 2/3 + 7800X3D)",
+        default_label="Default (On — Best for RDNA 2/3 + 8+ core CPUs)",
         choice_labels={
-            "0": "Off — Recommended for Ryzen 5800X3D & RX 9000 GPUs",
+            "0": "Off — Recommended for ≤6-core CPUs, Ryzen 5800X3D & RX 9000 GPUs",
             "1": "On — Batch Direct & Compute queues together",
         },
         impacts=("FPS: High on some CPUs/GPUs",),
@@ -677,6 +894,14 @@ _CURATED: dict[str, SettingMeta] = {
             "title": "1:1 Xbox Cores (title) — Strict mapping on 14+ core CPUs",
         },
         impacts=("CPU frame time",),
+    ),
+    "SWAP_MAX_MB": SettingMeta(
+        key="SWAP_MAX_MB",
+        title="Game Swap Limit",
+        group="Performance & Memory",
+        summary="Maximum swap (MiB) for the game scope. Default 2048; 0 disables swap. A higher limit can help low-RAM hosts avoid the scope limit, but does not add GPU memory.",
+        default_label="Default (2048 MiB)",
+        impacts=("RAM stability",),
     ),
     "KEEP_FREE": SettingMeta(
         key="KEEP_FREE",
@@ -745,6 +970,94 @@ _CURATED: dict[str, SettingMeta] = {
             "2": "2 — Drop 2 finest mips (minimum VRAM, softer textures)",
         },
         impacts=("VRAM: High", "Texture sharpness"),
+    ),
+    "VICTORY_TITLE_VRAM_MB": SettingMeta(
+        key="VICTORY_TITLE_VRAM_MB",
+        title="Title VRAM Budget (MiB)",
+        group="Performance & Memory",
+        summary=(
+            "Caps how much GPU VRAM is reserved for console unified memory pools (clamped between 1024 MiB and "
+            "VRAM minus 4 GiB). Unset reserves ~2.5 GiB on 8 GB cards; setting 1024 MiB frees ~1 GiB for "
+            "render targets, textures, and the Linux desktop."
+        ),
+        default_label="Default (Auto by VRAM size)",
+        choice_labels={
+            "1024": "1024 MiB — Compact (8 GB GPUs)",
+            "1536": "1536 MiB — Tight (8–12 GB)",
+            "2048": "2048 MiB — Balanced (12 GB)",
+            "3072": "3072 MiB — Moderate (12–16 GB)",
+            "4096": "4096 MiB — Generous (16 GB)",
+            "6144": "6144 MiB — Large (16–20 GB)",
+            "8192": "8192 MiB — Full (20 GB+)",
+        },
+        impacts=("VRAM: High", "8 GB stability"),
+    ),
+    "VICTORY_STATIC_VRAM": SettingMeta(
+        key="VICTORY_STATIC_VRAM",
+        title="Static Title VRAM Pools",
+        group="Performance & Memory",
+        summary=(
+            "Places static write-combined title pools in contiguous VRAM by default. Turning this OFF keeps them "
+            "in system RAM, freeing up to ~1.7 GiB of VRAM on 8 GB cards if you still hit VRAM limits."
+        ),
+        default_label="Default (On — Contiguous VRAM)",
+        choice_labels={
+            "0": "Off — Keep in RAM (max VRAM)",
+            "1": "On — Contiguous VRAM (default)",
+        },
+        impacts=("VRAM: High", "PCIe bandwidth"),
+    ),
+    "VICTORY_TEXTURE_ROOM_PERCENT": SettingMeta(
+        key="VICTORY_TEXTURE_ROOM_PERCENT",
+        title="Texture VRAM Soft Limit (%)",
+        group="Performance & Memory",
+        summary=(
+            "VRAM budget percentage where new host textures pause and idle cleanup starts. Unset uses 86% below "
+            "16 GiB VRAM and 90% on 16 GiB+ cards. Lowering to 80% on 8 GB cards leaves desktop headroom."
+        ),
+        default_label="Default (Auto: 86% / 90%)",
+        choice_labels={
+            "72": "72% — Very conservative",
+            "76": "76% — Conservative",
+            "80": "80% — Recommended for 8 GB",
+            "84": "84% — Balanced low-VRAM",
+            "86": "86% — Default (<16 GiB)",
+            "90": "90% — Default (16 GiB+)",
+        },
+        impacts=("VRAM: High", "Texture streaming"),
+    ),
+    "VICTORY_TEXTURE_ROOM_CAP_PERCENT": SettingMeta(
+        key="VICTORY_TEXTURE_ROOM_CAP_PERCENT",
+        title="Texture VRAM Hard Cap (%)",
+        group="Performance & Memory",
+        summary=(
+            "Hard VRAM usage ceiling where texture uploads stop completely. Unset uses 92% below 16 GiB and 94% "
+            "above. Setting 86% on 8 GB cards prevents amdgpu framebuffer out-of-memory crashes."
+        ),
+        default_label="Default (Auto: 92% / 94%)",
+        choice_labels={
+            "80": "80% — Maximum safety margin",
+            "84": "84% — Conservative",
+            "86": "86% — Recommended for 8 GB",
+            "90": "90% — Tight headroom",
+            "92": "92% — Default (<16 GiB)",
+            "94": "94% — Default (16 GiB+)",
+        },
+        impacts=("VRAM: High", "Crash prevention"),
+    ),
+    "VICTORY_TEXTURE_KEEP": SettingMeta(
+        key="VICTORY_TEXTURE_KEEP",
+        title="Texture Idle Eviction Line",
+        group="Performance & Memory",
+        summary=(
+            "Makes idle texture cleanup follow your lowered Texture VRAM Soft Limit instead of waiting for the "
+            "fixed 86% legacy threshold. Set to 'Follow Soft Limit' whenever Soft Limit is below 86%."
+        ),
+        default_label="Default (Fixed 86% legacy)",
+        choice_labels={
+            "line": "Follow Soft Limit (8 GB)",
+        },
+        impacts=("VRAM: Medium",),
     ),
     "VICTORY_POOL_MOVE": SettingMeta(
         key="VICTORY_POOL_MOVE",
@@ -821,6 +1134,17 @@ _CURATED: dict[str, SettingMeta] = {
         choice_labels={},
         kind="text",
     ),
+    "VICTORY_LIST_JOBS": SettingMeta(
+        key="VICTORY_LIST_JOBS",
+        title="Command-List Workers",
+        group="Performance & Memory",
+        summary=(
+            "Threads that prepare graphics commands during play. Automatic uses up to 10. "
+            "Once pipelines are ready, try fewer workers if the game still stutters. "
+            "Applies on the next launch."
+        ),
+        default_label="Default (Auto)",
+    ),
     "VICTORY_RECORD_PLACES": SettingMeta(
         key="VICTORY_RECORD_PLACES",
         title="Fast Texture Descriptor Lookup",
@@ -851,14 +1175,144 @@ _CURATED: dict[str, SettingMeta] = {
         impacts=("FPS: Medium", "Re-warms pipelines"),
         rewarms_pipelines=True,
     ),
+    "VICTORY_RECORDS_VSHARP": SettingMeta(
+        key="VICTORY_RECORDS_VSHARP",
+        title="Direct GPU Descriptors",
+        group="Performance & Memory",
+        summary=(
+            "Automatic uses direct buffer and texture descriptors when supported by the driver. "
+            "Try Compatibility if the game still stutters once pipelines are ready. "
+            "Let pipeline preparation finish after restarting before comparing."
+        ),
+        default_label="Default (Auto)",
+        choice_labels={"0": "Compatibility — Use the fallback descriptor path"},
+        rewarms_pipelines=True,
+    ),
     # --- Controls, Audio & UI ---
+    "VICTORY_NATIVE_INPUT": SettingMeta(
+        key="VICTORY_NATIVE_INPUT",
+        title="Native PC Keyboard & Mouse",
+        group="Controls, Audio & UI",
+        summary=(
+            "Context-aware PC keyboard and mouse bindings (WASD movement and car throttle, "
+            "direct 1:1 camera, world-map mouse, radial wheels, and aircraft controls)."
+        ),
+        default_label="Default (On)",
+        choice_labels={"0": "Off — Static/fallback pad", "1": "On — Native PC layout"},
+    ),
+    "VICTORY_MOUSE_CAMERA": SettingMeta(
+        key="VICTORY_MOUSE_CAMERA",
+        title="Mouse Camera Mode",
+        group="Controls, Audio & UI",
+        summary=(
+            "Direct injects 1:1 raw mouse motion straight into the game's camera with no "
+            "stick deadzone or smoothing. Stick uses emulated right-stick movement."
+        ),
+        default_label="Default (Direct 1:1)",
+        choice_labels={"direct": "Direct 1:1 — Raw camera hook", "stick": "Stick — Emulated right stick"},
+    ),
+    "VICTORY_MOUSE_SENS": SettingMeta(
+        key="VICTORY_MOUSE_SENS",
+        title="Mouse Sensitivity",
+        group="Controls, Audio & UI",
+        summary="Multiplier for mouse camera look speed (default 1.0).",
+        default_label="Default (1.0)",
+        choice_labels={
+            "0.5": "0.5x (Slow)",
+            "0.75": "0.75x",
+            "1.0": "1.0x (Default)",
+            "1.25": "1.25x",
+            "1.5": "1.5x",
+            "2.0": "2.0x (Fast)",
+        },
+    ),
+    "VICTORY_ADS_SENS": SettingMeta(
+        key="VICTORY_ADS_SENS",
+        title="Mouse ADS Sensitivity",
+        group="Controls, Audio & UI",
+        summary="Sensitivity multiplier while aiming a weapon on foot (0.1 to 2.0).",
+        default_label="Default (1.0)",
+        choice_labels={
+            "0.4": "0.4x (Precise)",
+            "0.6": "0.6x",
+            "0.8": "0.8x",
+            "1.0": "1.0x (Match hip-fire)",
+            "1.25": "1.25x",
+        },
+    ),
+    "VICTORY_MOUSE_INVERT_Y": SettingMeta(
+        key="VICTORY_MOUSE_INVERT_Y",
+        title="Invert Mouse Y Axis",
+        group="Controls, Audio & UI",
+        summary="Flips vertical mouse look up/down.",
+        default_label="Default (Off)",
+        choice_labels={"0": "Off — Standard", "1": "On — Inverted Y"},
+    ),
+    "VICTORY_MAP_MOUSE": SettingMeta(
+        key="VICTORY_MAP_MOUSE",
+        title="World Map Mouse",
+        group="Controls, Audio & UI",
+        summary=(
+            "Full shows a real mouse cursor on the world map with click select, drag pan, "
+            "and cursor-pivot scroll zoom. Wheel keeps scroll zoom only."
+        ),
+        default_label="Default (Full)",
+        choice_labels={
+            "full": "Full — Cursor, drag & zoom",
+            "wheel": "Wheel — Scroll zoom only",
+            "0": "Off — Gamepad map only",
+        },
+    ),
+    "VICTORY_VEHICLE_AUTO_CENTER": SettingMeta(
+        key="VICTORY_VEHICLE_AUTO_CENTER",
+        title="Vehicle Camera Auto-Center",
+        group="Controls, Audio & UI",
+        summary=(
+            "Auto holds the vehicle camera for 1.5 s after mouse movement before re-centering. "
+            "Off disables auto-centering completely. Press F8 in-game to cycle live."
+        ),
+        default_label="Default (Auto)",
+        choice_labels={
+            "auto": "Auto — Hold 1.5s after look",
+            "off": "Off — Never auto-center",
+            "on": "On — Stock auto-center",
+        },
+    ),
+    "VICTORY_LMB_MELEE": SettingMeta(
+        key="VICTORY_LMB_MELEE",
+        title="Left Click Unarmed Melee",
+        group="Controls, Audio & UI",
+        summary="On foot while unarmed, left mouse click also triggers melee punch (X).",
+        default_label="Default (Off)",
+        choice_labels={"0": "Off", "1": "On — LMB punches unarmed"},
+    ),
+    "VICTORY_PROMPTS": SettingMeta(
+        key="VICTORY_PROMPTS",
+        title="On-Screen Button Prompts",
+        group="Controls, Audio & UI",
+        summary=(
+            "Replaces the game's on-screen Xbox icons with PC keyboard keycaps or PlayStation "
+            "button symbols at launch. Auto picks PlayStation for DualSense/DualShock, Xbox for "
+            "Xbox/generic controllers, or PC keycaps for keyboard & mouse."
+        ),
+        default_label="Default (Auto)",
+        choice_labels={
+            "auto": "Auto — Detect controller / DualSense / KB&M",
+            "xbox": "Xbox — Stock icons",
+            "keyboard": "Keyboard — PC keycaps",
+            "playstation": "PlayStation — PS symbols",
+        },
+    ),
     "VICTORY_KBM_PC": SettingMeta(
         key="VICTORY_KBM_PC",
-        title="PC Keyboard & Mouse Controls",
+        title="Static PC Pad Layout (Legacy)",
         group="Controls, Audio & UI",
-        summary="Enables PC-style WASD + mouse camera controls instead of raw console keyboard bindings.",
+        summary=(
+            "Legacy static controller-style PC mapping, only used when Native PC Keyboard & "
+            "Mouse is turned off. Safe to leave off."
+        ),
         default_label="Default (Off)",
-        choice_labels={"0": "Off — Default bindings", "1": "On — PC keyboard & mouse layout"},
+        choice_labels={"0": "Off — Use Native PC layout", "1": "On — Static fallback pad"},
     ),
     "VICTORY_DUALSENSE": SettingMeta(
         key="VICTORY_DUALSENSE",
@@ -919,13 +1373,15 @@ _CURATED: dict[str, SettingMeta] = {
     ),
     "VICTORY_SKIP_BINK": SettingMeta(
         key="VICTORY_SKIP_BINK",
-        title="Skip Startup & Menu Movies",
+        title="Skip Intro Movie (Legacy)",
         group="Controls, Audio & UI",
-        summary="Skips one-time logo/intro movies ('1'), or also skips looping menu background videos ('all').",
+        summary=(
+            "Legacy alias for intro-only movie skipping (broad skipping can crash in-game videos). "
+            "Prefer Skip Intro Movie Only instead."
+        ),
         default_label="Default (Off — Play all movies)",
         choice_labels={
-            "1": "One-Time Movies (1) — Skip startup logos & intro",
-            "all": "All Movies (all) — Also skip looping menu backgrounds",
+            "1": "Intro Only (1) — Legacy safe intro skip",
         },
     ),
     "VICTORY_PANEL": SettingMeta(
@@ -970,6 +1426,106 @@ _CURATED: dict[str, SettingMeta] = {
         summary="Experimental: after shader faults in ray tracing, maps up to four following 4 MiB memory cells ahead of time.",
         default_label="Default (Off)",
         choice_labels={"0": "Off", "1": "On — Experimental look-ahead"},
+    ),
+    "VICTORY_HW_RT_REFIT": SettingMeta(
+        key="VICTORY_HW_RT_REFIT",
+        title="Hardware RT: Refit Updates",
+        group="Advanced & Experimental",
+        summary="With Hardware Ray Tracing enabled, updates matching BLAS geometry in place via DXR refit (0 forces full rebuilds).",
+        default_label="Default (On — Refit)",
+        choice_labels={"0": "Off — Full rebuild each update", "1": "On — DXR refit (default)"},
+    ),
+    "VICTORY_HW_RT_ARENA": SettingMeta(
+        key="VICTORY_HW_RT_ARENA",
+        title="Hardware RT: Shared BLAS Blocks",
+        group="Advanced & Experimental",
+        summary="With Hardware Ray Tracing enabled, sub-allocates BLAS buffers from shared 64 MiB blocks instead of per-BLAS buffers.",
+        default_label="Default (On — Shared blocks)",
+        choice_labels={"0": "Off — Separate buffer per BLAS", "1": "On — Shared 64 MiB blocks"},
+    ),
+    "VICTORY_HW_RT_DEMOTE": SettingMeta(
+        key="VICTORY_HW_RT_DEMOTE",
+        title="Hardware RT: Compact Idle Structures",
+        group="Advanced & Experimental",
+        summary="Auto by default with Hardware Ray Tracing: compacts idle updatable BLAS when VRAM is tight (8–12 GB GPUs) and skips redundant rebuilds on 16–24 GB GPUs.",
+        default_label="Default (Auto — VRAM-aware)",
+        choice_labels={"auto": "Auto — VRAM-aware (default)", "0": "Off — Keep updatable BLAS uncompacted", "1": "On — Always compact idle BLAS"},
+        impacts=("VRAM: Lower on 8–12 GB",),
+    ),
+    "VICTORY_HW_RT_COMPACT": SettingMeta(
+        key="VICTORY_HW_RT_COMPACT",
+        title="Hardware RT: BLAS Compaction",
+        group="Advanced & Experimental",
+        summary="Controls DXR BLAS compaction: Auto compacts only when VRAM headroom is tight, saving GPU build/copy time on 16–24 GB cards.",
+        default_label="Default (Auto — VRAM-aware)",
+        choice_labels={"auto": "Auto — VRAM-aware (default)", "1": "On — Always compact BLAS", "0": "Off — Never compact BLAS"},
+        impacts=("FPS: Higher on 16–24 GB",),
+    ),
+    "VICTORY_HW_RT_PACK": SettingMeta(
+        key="VICTORY_HW_RT_PACK",
+        title="Hardware RT: Return Sparse Blocks",
+        group="Advanced & Experimental",
+        summary="Experimental: packs sparse long-lived HWRT BLAS blocks into fuller ones and returns freed 64 MiB blocks to the GPU.",
+        default_label="Default (Off)",
+        choice_labels={"0": "Off", "1": "On — Experimental defragment"},
+    ),
+    "VICTORY_HW_RT_REUSE": SettingMeta(
+        key="VICTORY_HW_RT_REUSE",
+        title="Hardware RT: Drop Overwritten Structures",
+        group="Advanced & Experimental",
+        summary=(
+            "On by default with Hardware Ray Tracing: frees host BLAS structures whose title memory has been overwritten "
+            "so HWRT VRAM stays bounded instead of growing until OOM."
+        ),
+        default_label="Default (On — Reclaim BLAS)",
+        choice_labels={"0": "Off — Keep structures (VRAM grows)", "1": "On — Reclaim overwritten BLAS (default)"},
+        impacts=("VRAM: Essential for HWRT",),
+    ),
+    "VICTORY_HW_RT_NAMED": SettingMeta(
+        key="VICTORY_HW_RT_NAMED",
+        title="Hardware RT: Count Overwritten Structures",
+        group="Advanced & Experimental",
+        summary="Diagnostic: logs counts of kept HWRT structures that the title overwrote or named in a TLAS.",
+        default_label="Default (Off)",
+        choice_labels={"0": "Off", "1": "On — Diagnostic counts"},
+    ),
+    "VICTORY_HW_RT_NAMED_DUMP": SettingMeta(
+        key="VICTORY_HW_RT_NAMED_DUMP",
+        title="Hardware RT: Dump Kept Structures",
+        group="Advanced & Experimental",
+        summary="Diagnostic (with Count Overwritten Structures = On): dumps every kept HWRT structure address once per minute.",
+        default_label="Default (Off)",
+        choice_labels={"0": "Off", "1": "On — Verbose minute dump"},
+    ),
+    "VICTORY_HW_RT_LEAN_BUILDER": SettingMeta(
+        key="VICTORY_HW_RT_LEAN_BUILDER",
+        title="Hardware RT: Lean Title Builder",
+        group="Advanced & Experimental",
+        summary="On by default with Hardware Ray Tracing: skips redundant title-side GPU BVH builds when lifted HWRT shaders trace host DXR structures instead.",
+        default_label="Default (On — Skip title builder)",
+        choice_labels={"0": "Off — Keep title builder", "1": "On — Skip title builder (default)"},
+        impacts=("FPS: Higher with HWRT",),
+    ),
+    "VICTORY_HW_RT_LIFT": SettingMeta(
+        key="VICTORY_HW_RT_LIFT",
+        title="Hardware RT: Lift Traversal Loops",
+        group="Advanced & Experimental",
+        summary="Diagnostic: 0 finds and counts RT traversal loops without lifting them to DXR RayQuery (alters HWRT shader cache).",
+        default_label="Default (On — Lift loops)",
+        choice_labels={"0": "Off — Count only (no lift)", "1": "On — Lift to DXR RayQuery"},
+        rewarms_pipelines=True,
+    ),
+    "VICTORY_HW_RT_WHY": SettingMeta(
+        key="VICTORY_HW_RT_WHY",
+        title="Hardware RT: Lift Diagnostic Detail",
+        group="Advanced & Experimental",
+        summary="Diagnostic for shader translation: prints to stderr why each RT traversal loop was lifted or kept in software.",
+        default_label="Default (Off)",
+        choice_labels={
+            "1": "Level 1 — Summary reasons",
+            "2": "Level 2 — Loop proofs & loads",
+            "3": "Level 3 — Full lane-mask detail",
+        },
     ),
     "VICTORY_WARM_SYNC": SettingMeta(
         key="VICTORY_WARM_SYNC",
@@ -1035,6 +1591,9 @@ _FALLBACK_GROUP_MAP: dict[str, str] = {
 def build_display_settings(defs: list[SettingDef]) -> list[DisplaySetting]:
     """Merge `run.conf.default` definitions with curated plain-English metadata."""
     merged: list[DisplaySetting] = []
+    # PROTON is a shell-only path, not an in-game menu setting.
+    if not any(sdef.name == "PROTON" for sdef in defs):
+        defs = [*defs, SettingDef("PROTON", "Preferred Proton Folder", "", "", (), "")]
     for sdef in defs:
         meta = _CURATED.get(sdef.name)
         if meta is not None:
@@ -1052,6 +1611,7 @@ def build_display_settings(defs: list[SettingDef]) -> list[DisplaySetting]:
                     impacts=meta.impacts,
                     rewarms_pipelines=meta.rewarms_pipelines,
                     kind=meta.kind,
+                    warning=meta.warning,
                 )
             )
         else:

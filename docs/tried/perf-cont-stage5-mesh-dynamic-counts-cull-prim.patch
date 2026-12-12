@@ -1,0 +1,728 @@
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+index 5733ce8..d0997aa 100644
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -714,6 +714,320 @@ fn export_format_fits(
+     }
+ }
+ 
++/// A mesh shader's runtime output count extracted from `s_sendmsg(GS_ALLOC_REQ)`.
++#[derive(Debug, Clone, Copy)]
++enum MeshCount {
++    Const(u32),
++    Val(Value),
++}
++
++/// Dynamic `SetMeshOutputCounts(nv, np)` recovered from a console mesh
++/// program's `s_sendmsg(GS_ALLOC_REQ)` and emitted at the end of `block`
++/// (the uniform block immediately dominating the single-lane allocation block).
++#[derive(Debug, Clone, Copy)]
++struct MeshAlloc {
++    block: usize,
++    nv: MeshCount,
++    np: MeshCount,
++    /// When the console compiler wrapped `(nv, np)` in its GFX10
++    /// out-of-range/zero workaround (`oor ? 1 : count` + lane-0 dummy culled
++    /// export), the `SCC` boolean value (and whether it is inverted) that is
++    /// true when out-of-range/empty. Setting `(0, 0)` directly lets GFX11 NGG
++    /// skip all vertex/primitive allocation and exports on culled meshlets.
++    oor_scc: Option<(Value, bool)>,
++}
++
++/// Recovers dynamic `(nv, np)` counts from a mesh program's unique
++/// `s_sendmsg(GS_ALLOC_REQ)` if `b_pre = idom[b_alloc]` executes uniformly
++/// exactly once before every export and every count input dominates `b_pre`.
++#[allow(clippy::too_many_arguments)]
++fn find_mesh_alloc(
++    p: &Program,
++    io: &Io,
++    order: &[usize],
++    index: &[usize],
++    idom: &[usize],
++    alloc_blocks: &[usize],
++    all_lanes_map: Option<&[bool]>,
++    bad: &HashMap<Value, Why>,
++) -> Option<MeshAlloc> {
++    if alloc_blocks.len() != 1 {
++        return None;
++    }
++    let b_alloc = alloc_blocks[0];
++    let i_alloc = p.blocks[b_alloc].insts.iter().position(|i| {
++        i.name() == "s_sendmsg" && matches!(i.fields, Fields::Sopp { imm } if imm & 0xF == GS_ALLOC_REQ)
++    })?;
++    if p.blocks[b_alloc].insts[i_alloc + 1..].iter().any(|i| {
++        i.name() == "s_sendmsg" && matches!(i.fields, Fields::Sopp { imm } if imm & 0xF == GS_ALLOC_REQ)
++    }) {
++        return None;
++    }
++    if index[b_alloc] == usize::MAX {
++        return None;
++    }
++    let b_pre = idom[b_alloc];
++    if b_pre == b_alloc || b_pre == usize::MAX || index[b_pre] == usize::MAX {
++        return None;
++    }
++    if !all_lanes_map.is_some_and(|m| m[b_pre]) {
++        return None;
++    }
++    let dominates = |a: usize, mut b: usize| -> bool {
++        if index[a] == usize::MAX || index[b] == usize::MAX {
++            return false;
++        }
++        loop {
++            if b == a {
++                return true;
++            }
++            if idom[b] == b || idom[b] == usize::MAX {
++                return false;
++            }
++            b = idom[b];
++        }
++    };
++    for &b in order {
++        match p.blocks[b].exit {
++            Exit::Indirect => return None,
++            Exit::End if !dominates(b_pre, b) => return None,
++            _ => {}
++        }
++    }
++    {
++        let mut seen = vec![false; p.blocks.len()];
++        let mut work = p.blocks[b_pre].exit.successors();
++        while let Some(u) = work.pop() {
++            if u == b_pre {
++                return None;
++            }
++            if !seen[u] {
++                seen[u] = true;
++                work.extend(p.blocks[u].exit.successors());
++            }
++        }
++    }
++    for e in &io.exports {
++        let eb = e.site.0;
++        if index[eb] == usize::MAX {
++            continue;
++        }
++        if eb == b_pre || !dominates(b_pre, eb) {
++            return None;
++        }
++    }
++
++    let mut def_block: HashMap<Value, usize> = HashMap::new();
++    let mut def_inst: HashMap<Value, (usize, usize)> = HashMap::new();
++    for &(_, v) in &p.inputs {
++        def_block.insert(v, order[0]);
++    }
++    for &b in order {
++        for phi in &p.blocks[b].phis {
++            def_block.insert(phi.value, b);
++        }
++        for (i, inst) in p.blocks[b].insts.iter().enumerate() {
++            for &(_, v) in &inst.writes {
++                def_block.insert(v, b);
++                def_inst.insert(v, (b, i));
++            }
++        }
++    }
++
++    let inline_const = |op: &Operand| -> Option<u32> {
++        match *op {
++            Operand::Const(c @ 128..=192) => Some(u32::from(c) - 128),
++            Operand::Literal(x) => Some(x),
++            _ => None,
++        }
++    };
++    let op_to_count = |op: &Operand, inst: &Inst| -> Option<MeshCount> {
++        if let Some(k) = inline_const(op) {
++            return Some(MeshCount::Const(k));
++        }
++        match *op {
++            Operand::Scalar { code, dwords: 1 } => inst.read(Reg::S(code)).map(MeshCount::Val),
++            Operand::Vector { reg, dwords: 1 } => inst.read(Reg::V(reg)).map(MeshCount::Val),
++            _ => None,
++        }
++    };
++    let resolve_mov = |mut c: MeshCount| -> MeshCount {
++        for _ in 0..8 {
++            let MeshCount::Val(v) = c else { break };
++            let Some(&(db, di)) = def_inst.get(&v) else { break };
++            let inst = &p.blocks[db].insts[di];
++            match (inst.name(), &inst.fields) {
++                ("s_mov_b32", Fields::Sop { src, .. }) if src.len() == 1 => {
++                    if let Some(next) = op_to_count(&src[0], inst) {
++                        c = next;
++                        continue;
++                    }
++                }
++                ("v_mov_b32", Fields::Valu(vu))
++                    if vu.src.len() == 1
++                        && vu.neg == 0
++                        && vu.abs == 0
++                        && vu.sdwa.is_none()
++                        && vu.dpp.is_none() =>
++                {
++                    if let Some(next) = op_to_count(&vu.src[0], inst) {
++                        c = next;
++                        continue;
++                    }
++                }
++                _ => {}
++            }
++            break;
++        }
++        c
++    };
++
++    let m0_val = p.blocks[b_alloc].insts[i_alloc].read(Reg::S(crate::ir::M0))?;
++    let m0_resolved = resolve_mov(MeshCount::Val(m0_val));
++    let (nv_raw, np_raw) = match m0_resolved {
++        MeshCount::Const(k) => (MeshCount::Const(k & 0xFFF), MeshCount::Const((k >> 12) & 0xFFF)),
++        MeshCount::Val(v) => {
++            let &(db, di) = def_inst.get(&v)?;
++            let inst = &p.blocks[db].insts[di];
++            let Fields::Sop { src, .. } = &inst.fields else {
++                return None;
++            };
++            if inst.name() != "s_or_b32" || src.len() != 2 {
++                return None;
++            }
++            let a = resolve_mov(op_to_count(&src[0], inst)?);
++            let b = resolve_mov(op_to_count(&src[1], inst)?);
++            let shifted_12 = |c: MeshCount| -> Option<MeshCount> {
++                let MeshCount::Val(sv) = c else { return None };
++                let &(sb, si) = def_inst.get(&sv)?;
++                let sinst = &p.blocks[sb].insts[si];
++                let Fields::Sop { src: ssrc, .. } = &sinst.fields else {
++                    return None;
++                };
++                if sinst.name() == "s_lshl_b32"
++                    && ssrc.len() == 2
++                    && inline_const(&ssrc[1]) == Some(12)
++                {
++                    op_to_count(&ssrc[0], sinst).map(&resolve_mov)
++                } else {
++                    None
++                }
++            };
++            if let Some(np) = shifted_12(a) {
++                (b, np)
++            } else if let Some(np) = shifted_12(b) {
++                (a, np)
++            } else {
++                return None;
++            }
++        }
++    };
++
++    let count_ready = |c: MeshCount| -> bool {
++        match c {
++            MeshCount::Const(_) => true,
++            MeshCount::Val(v) => {
++                !bad.contains_key(&v)
++                    && def_block.get(&v).is_some_and(|&db| dominates(db, b_pre))
++            }
++        }
++    };
++
++    let unwrap_oor = |c: MeshCount| -> Option<(MeshCount, Value)> {
++        let MeshCount::Val(v) = c else { return None };
++        let &(rb, ri) = def_inst.get(&v)?;
++        let rinst = &p.blocks[rb].insts[ri];
++        let Fields::Valu(rvu) = &rinst.fields else {
++            return None;
++        };
++        if rinst.name() != "v_readfirstlane_b32" || rvu.src.len() != 1 {
++            return None;
++        }
++        let Operand::Vector { reg, dwords: 1 } = rvu.src[0] else {
++            return None;
++        };
++        let v_src = rinst.read(Reg::V(reg))?;
++        let &(cb, ci) = def_inst.get(&v_src)?;
++        let cinst = &p.blocks[cb].insts[ci];
++        let Fields::Valu(cvu) = &cinst.fields else {
++            return None;
++        };
++        if cinst.name() != "v_cndmask_b32"
++            || cvu.src.len() != 3
++            || cvu.neg != 0
++            || cvu.abs != 0
++            || inline_const(&cvu.src[1]) != Some(1)
++        {
++            return None;
++        }
++        let Operand::Scalar { code, dwords: 2 } = cvu.src[2] else {
++            return None;
++        };
++        let oor_lo = cinst.read(Reg::S(code))?;
++        let orig = op_to_count(&cvu.src[0], cinst).map(&resolve_mov)?;
++        Some((orig, oor_lo))
++    };
++
++    if let (Some((orig_nv, oor_lo_v)), Some((orig_np, oor_lo_p))) =
++        (unwrap_oor(nv_raw), unwrap_oor(np_raw))
++        && oor_lo_v == oor_lo_p
++    {
++        let oor_scc = def_inst.get(&oor_lo_v).and_then(|&(sb, si)| {
++            let sinst = &p.blocks[sb].insts[si];
++            let Fields::Sop { src, .. } = &sinst.fields else {
++                return None;
++            };
++            if sinst.name() != "s_cselect_b64" || src.len() != 2 {
++                return None;
++            }
++            let is_exec = |op: &Operand| matches!(op, Operand::Scalar { code: 126, dwords: 2 });
++            let is_zero = |op: &Operand| inline_const(op) == Some(0);
++            let invert = if is_exec(&src[0]) && is_zero(&src[1]) {
++                false
++            } else if is_zero(&src[0]) && is_exec(&src[1]) {
++                true
++            } else {
++                return None;
++            };
++            let scc = sinst.read(Reg::Scc)?;
++            if !bad.contains_key(&scc) && def_block.get(&scc).is_some_and(|&db| dominates(db, b_pre))
++            {
++                Some((scc, invert))
++            } else {
++                None
++            }
++        });
++        let alloc_uses_oor = p.blocks[b_alloc].insts.iter().any(|i| {
++            i.name() == "s_andn2_b64"
++                && matches!(&i.fields, Fields::Sop { src, .. } if src.len() == 2
++                    && matches!(src[0], Operand::Scalar { code: 126, dwords: 2 })
++                    && matches!(src[1], Operand::Scalar { code, dwords: 2 } if i.read(Reg::S(code)) == Some(oor_lo_v)))
++        });
++        if let Some(scc) = oor_scc
++            && alloc_uses_oor
++            && count_ready(orig_nv)
++            && count_ready(orig_np)
++        {
++            return Some(MeshAlloc {
++                block: b_pre,
++                nv: orig_nv,
++                np: orig_np,
++                oor_scc: Some(scc),
++            });
++        }
++    }
++
++    if count_ready(nv_raw) && count_ready(np_raw) {
++        return Some(MeshAlloc {
++            block: b_pre,
++            nv: nv_raw,
++            np: np_raw,
++            oor_scc: None,
++        });
++    }
++    None
++}
++
+ struct Lower<'a> {
+     s: Shader,
+     x: &'a Parts<'a>,
+@@ -808,6 +1122,13 @@ struct Lower<'a> {
+     flat: Option<V>,
+     /// Mesh: IR blocks whose `s_barrier` is left out.
+     no_barrier: HashSet<usize>,
++    /// Mesh: dynamic `SetMeshOutputCounts` site and counts recovered from `GS_ALLOC_REQ`.
++    mesh_alloc: Option<MeshAlloc>,
++    /// Mesh: `b_alloc`-dominated blocks whose console OOR dummy exports are skipped
++    /// because `mesh_alloc` already emits `(0, 0)` when `oor_scc` is true.
++    mesh_oor_blocks: HashSet<usize>,
++    /// Mesh: primitive output element index of `SV_CullPrimitive` in `self.s.prims`.
++    mesh_cull_prim: Option<u32>,
+     /// A group barrier before every LDS access (a console wave run as two host waves).
+     split_lds: bool,
+     /// With `split_lds`, LDS accesses in lane branches: per IR block whether every lane runs
+@@ -2769,6 +3090,8 @@ impl<'a> Lower<'a> {
+             }
+         }
+         let mut no_barrier = HashSet::new();
++        let mut mesh_alloc = None;
++        let mut mesh_oor_blocks = HashSet::new();
+         if let StageIo::Ms(ms) = &x.native.io {
+             s.prims = x.prims.clone();
+             s.threads = Some([ms.threads, 1, 1]);
+@@ -2798,6 +3121,17 @@ impl<'a> Lower<'a> {
+                     })
+                 })
+                 .collect();
++            mesh_alloc = find_mesh_alloc(
++                p,
++                x.io,
++                &order,
++                &index,
++                &idom,
++                &alloc,
++                all_lanes_map.as_deref(),
++                bad,
++            );
++            let skip_oor_dummy = mesh_alloc.is_some_and(|a| a.oor_scc.is_some());
+             for &b in &order {
+                 let mut d = b;
+                 let dominated = loop {
+@@ -2812,6 +3146,9 @@ impl<'a> Lower<'a> {
+                 if ms.lds_bytes == 0 || dominated {
+                     no_barrier.insert(b);
+                 }
++                if skip_oor_dummy && dominated {
++                    mesh_oor_blocks.insert(b);
++                }
+             }
+         }
+         Lower {
+@@ -2930,6 +3267,9 @@ impl<'a> Lower<'a> {
+             wave_base: None,
+             flat: None,
+             no_barrier,
++            mesh_alloc,
++            mesh_oor_blocks,
++            mesh_cull_prim: None,
+             half_outputs: half_outputs(&x.native.io, &x.outputs),
+             mask_data: match x.native.stage {
+                 HwStage::Cs => MaskData::Console,
+@@ -3728,6 +4068,12 @@ impl<'a> Lower<'a> {
+                 i += 1;
+             }
+             self.mask_ok = self.mask_data == MaskData::Console;
++            if let (Some(mesh), Some(alloc)) = (self.s.mesh, self.mesh_alloc)
++                && alloc.block == b
++            {
++                self.emit_mesh_alloc(mesh, alloc)
++                    .map_err(|w| unsupported(p.blocks[b].offset, w))?;
++            }
+             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].1) {
+                 self.lds_meeting();
+             }
+@@ -7612,6 +7958,30 @@ impl<'a> Lower<'a> {
+         if threads > 128 || mesh.max_vertices > 256 || mesh.max_primitives > 256 {
+             return Err("a mesh shader beyond the host's limits");
+         }
++        // Declare `SV_CullPrimitive` (semantic kind 30, unallocated bool/u32) so
++        // culled/unwritten primitives set hardware `null_prim` in `exp prim`
++        // instead of entering the primitive assembler as degenerate `(0,0,0)`
++        // triangles. Written only at `local_invocation_index` (`flat`) when
++        // `max_primitives <= threads`, so RADV keeps it in a VGPR (0 LDS).
++        let cull_id = if let Some(pos) = self.s.prims.iter().position(|e| e.kind == 30) {
++            pos as u32
++        } else {
++            let id = self.s.prims.len() as u32;
++            self.s.prims.push(SigElement {
++                name: "SV_CullPrimitive".into(),
++                index: 0,
++                kind: 30,
++                comp: 5,
++                interp: 1,
++                row: None,
++                col: 0,
++                cols: 1,
++                usage: 1,
++                half: false,
++            });
++            id
++        };
++        self.mesh_cull_prim = Some(cull_id);
+         // D3D12 caps the outputs of the declared maxima at 32 KiB. Lane n
+         // writes only vertex n and primitive n, so maxima past the lanes are
+         // never reached: they come down to the lane count when the outputs
+@@ -7633,21 +8003,89 @@ impl<'a> Lower<'a> {
+             }
+             self.s.mesh = Some(mesh);
+         }
+-        let e = self.s.entry;
++        // Ensure `flat` is created in the entry block.
++        let _ = self.mesh_thread();
++        // When `find_mesh_alloc` recovered dynamic counts from `GS_ALLOC_REQ`,
++        // `setMeshOutputCounts` and default primitive culling are deferred to
++        // `emit_mesh_alloc` at the end of `alloc.block` (strictly before every
++        // export). Otherwise fall back to the declared maxima in the entry block.
++        if self.mesh_alloc.is_none() {
++            let void = self.s.t.void;
++            let (v, p) = (
++                self.s.m.i32(mesh.max_vertices),
++                self.s.m.i32(mesh.max_primitives),
++            );
++            self.s.op(
++                self.cur,
++                "setMeshOutputCounts",
++                Attr::NoUnwind,
++                void,
++                168,
++                &[v, p],
++            );
++            self.init_mesh_primitives(mesh, p);
++        }
++        Ok(())
++    }
++
++    fn emit_mesh_alloc(
++        &mut self,
++        mesh: super::shader::Mesh,
++        alloc: MeshAlloc,
++    ) -> Result<(), Why> {
++        let eval_count = |l: &mut Self, count: MeshCount| -> Result<V, Why> {
++            match count {
++                MeshCount::Const(k) => Ok(l.s.m.i32(k)),
++                MeshCount::Val(v) => l.i32_of(v),
++            }
++        };
++        let mut nv = eval_count(self, alloc.nv)?;
++        let mut np = eval_count(self, alloc.np)?;
++        let z = self.s.m.i32(0);
++        let mv = self.s.m.i32(mesh.max_vertices);
++        let mp = self.s.m.i32(mesh.max_primitives);
++        let v_bad = self.s.m.cmp(self.cur, pred::IUGT, nv, mv);
++        let p_bad = self.s.m.cmp(self.cur, pred::IUGT, np, mp);
++        let mut zero_out = self.s.m.bin(self.cur, Bin::Or, v_bad, p_bad);
++        if let Some((oor_scc, invert)) = alloc.oor_scc {
++            let mut oor = match self.get(oor_scc)? {
++                Val::Bit(x) => x,
++                Val::I32(x) => self.s.m.cmp(self.cur, pred::NE, x, z),
++                Val::Missing(w) => return Err(w),
++            };
++            if invert {
++                let t = self.s.m.bool(true);
++                oor = self.s.m.bin(self.cur, Bin::Xor, oor, t);
++            }
++            zero_out = self.s.m.bin(self.cur, Bin::Or, zero_out, oor);
++        }
++        nv = self.s.m.select(self.cur, zero_out, z, nv);
++        np = self.s.m.select(self.cur, zero_out, z, np);
+         let void = self.s.t.void;
+-        let (v, p) = (
+-            self.s.m.i32(mesh.max_vertices),
+-            self.s.m.i32(mesh.max_primitives),
++        self.s.op(
++            self.cur,
++            "setMeshOutputCounts",
++            Attr::NoUnwind,
++            void,
++            168,
++            &[nv, np],
+         );
+-        self.s
+-            .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
++        let max_p = self.s.m.i32(mesh.max_primitives);
++        self.init_mesh_primitives(mesh, max_p);
++        Ok(())
++    }
++
++    /// Initializes every primitive slot up to `max_primitives` to culled
++    /// (`(0,0,0)` + `SV_CullPrimitive = 1`) right after `setMeshOutputCounts`,
++    /// so any primitive lane within `np` that never runs `exp prim` is hardware
++    /// culled rather than emitting uninitialized indices.
++    fn init_mesh_primitives(&mut self, mesh: super::shader::Mesh, max_p: V) {
++        let threads = self.s.threads.expect("mesh")[0];
++        let void = self.s.t.void;
+         let flat = self.mesh_thread();
+         let z = self.s.m.i32(0);
+-        // Every primitive of the declared count starts culled, also those
+-        // past the lanes (a count of 256 with 128 lanes): lane n culls
+-        // primitives n, n + lanes, ... The host draws all it was promised,
+-        // and one never written has whatever indices its memory held: long
+-        // triangles over the whole target, each pixel of them shaded.
++        let one = self.s.m.i32(1);
++        let col0 = self.s.m.i8(0);
+         let passes = mesh.max_primitives.div_ceil(threads.max(1));
+         for pass in 0..passes {
+             let index = if pass == 0 {
+@@ -7657,7 +8095,7 @@ impl<'a> Lower<'a> {
+                 self.s.m.bin(self.cur, Bin::Add, flat, past)
+             };
+             let guard = ((pass + 1) * threads > mesh.max_primitives)
+-                .then(|| self.s.m.cmp(self.cur, pred::IULT, index, p));
++                .then(|| self.s.m.cmp(self.cur, pred::IULT, index, max_p));
+             let at = self.begin_guarded(guard);
+             self.s.op(
+                 self.cur,
+@@ -7667,9 +8105,19 @@ impl<'a> Lower<'a> {
+                 169,
+                 &[index, z, z, z],
+             );
++            if let Some(cull_id) = self.mesh_cull_prim {
++                let id = self.s.m.i32(cull_id);
++                self.s.op(
++                    self.cur,
++                    "storePrimitiveOutput.i32",
++                    Attr::NoUnwind,
++                    void,
++                    172,
++                    &[id, z, col0, one, index],
++                );
++            }
+             self.end_guarded(at, &[]);
+         }
+-        Ok(())
+     }
+ 
+     /// Mesh: the thread's index in the group, which is its vertex and
+@@ -18846,6 +19294,9 @@ impl<'a> Lower<'a> {
+         export_format_fits(formats, e.target, mask, e.compressed)?;
+         let guard = self.guard(b, i)?;
+         let mesh = self.s.mesh.is_some();
++        if mesh && self.mesh_oor_blocks.contains(&b) {
++            return Ok(());
++        }
+         let c = self.cur;
+         if let Some(g) = guard
+             && !mesh
+@@ -19229,6 +19680,19 @@ impl<'a> Lower<'a> {
+         let void = self.s.t.void;
+         self.s
+             .op(c, "emitIndices", Attr::NoUnwind, void, 169, &args);
++        if let Some(cull_id) = self.mesh_cull_prim {
++            let cull_i32 = self.s.m.cast(c, Cast::ZExt, culled, self.s.t.i32);
++            let id = self.s.m.i32(cull_id);
++            let col0 = self.s.m.i8(0);
++            self.s.op(
++                c,
++                "storePrimitiveOutput.i32",
++                Attr::NoUnwind,
++                void,
++                172,
++                &[id, z, col0, cull_i32, flat],
++            );
++        }
+         self.end_guarded(at, &[]);
+         Ok(())
+     }
+@@ -22620,4 +23084,122 @@ mod tests {
+         };
+         assert!(lower(&parts).is_ok());
+     }
++
++    #[test]
++    fn mesh_cull_primitive_and_dynamic_alloc_req() {
++        use super::super::container::SigElement;
++        use super::{GS_ALLOC_REQ, all_lane_blocks, find_mesh_alloc};
++        use crate::gfx10::Fields;
++        use crate::native::MeshIo;
++        use std::collections::HashMap;
++        // Minimal console mesh program using the exact Xbox GFX10 GS_ALLOC_REQ + OOR
++        // template: s38 = nv (3), s40 = np (1), v0 = thread index (0).
++        let words: &[u32] = &[
++            0xBEA6_0383, // s_mov_b32 s38, 3 (nv)
++            0xBEA8_0381, // s_mov_b32 s40, 1 (np)
++            0x7E00_0280, // v_mov_b32 v0, 0
++            0x7E02_02F2, // v_mov_b32 v1, 1.0
++            0xBF06_8026, // s_cmp_eq_u32 s38, 0
++            0xBE80_047E, // s_mov_b64 s[0:1], exec
++            0x8582_807E, // s_cselect_b64 s[2:3], exec, 0
++            0xD501_0006,
++            0x0009_0226, // v_cndmask_b32 v6, s38, 1, s[2:3]
++            0xD501_0007,
++            0x0009_0228, // v_cndmask_b32 v7, s40, 1, s[2:3]
++            0x8984_C102, // s_xor_b64 s[4:5], s[2:3], -1
++            0x7E0C_0506, // v_readfirstlane_b32 s6, v6
++            0x7E0E_0507, // v_readfirstlane_b32 s7, v7
++            0x7DA4_0080, // v_cmpx_eq_u32 exec, 0, v0
++            0xBF88_000D, // s_cbranch_execz +13
++            0x8F07_8C07, // s_lshl_b32 s7, s7, 12
++            0x8AEA_027E, // s_andn2_b64 vcc, exec, s[2:3]
++            0x8806_0607, // s_or_b32 s6, s7, s6
++            0xBEFC_0306, // s_mov_b32 m0, s6
++            0xBF90_0009, // s_sendmsg GS_ALLOC_REQ
++            0xBF8C_0000, // s_waitcnt 0
++            0xBF87_0006, // s_cbranch_vccnz +6
++            0xBF8A_0000, // s_barrier
++            0x7E0C_7081, // v_bfrev_b32 v6, 1 (0x80000000)
++            0xF800_08C0,
++            0x0000_0000, // exp pos0, off, off, off, off done
++            0xF800_0941,
++            0x0000_0006, // exp prim, v6, off, off, off done
++            0xBF8C_FF0F, // s_waitcnt
++            0xBEFE_0400, // s_mov_b64 exec, s[0:1]
++            0x7E0A_0280, // v_mov_b32 v5, 0
++            0xF800_0941,
++            0x0000_0005, // exp prim, v5, off, off, off done
++            0xF800_08CF,
++            0x0101_0101, // exp pos0, v1, v1, v1, v1 done
++            S_ENDPGM,
++        ];
++        let native = NativeProgram {
++            stage: HwStage::Ms,
++            wave64: true,
++            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
++            vgprs: 8,
++            layout: Vec::new(),
++            used: Vec::new(),
++            io: StageIo::Ms(MeshIo {
++                threads: 128,
++                max_vertices: 128,
++                max_primitives: 128,
++                topology: 2,
++                lds_bytes: 0,
++                clip_cntl: 0,
++                outputs: Vec::new(),
++            }),
++        };
++        let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
++        let st = structure::structure(&p).unwrap();
++        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
++        let io = io::raise(&p, &native).unwrap();
++        let order = ir::reverse_postorder(&p.blocks);
++        let mut index = vec![usize::MAX; p.blocks.len()];
++        for (n, &b) in order.iter().enumerate() {
++            index[b] = n;
++        }
++        let idom = ir::idoms(&p.blocks, &order, &index);
++        let alloc: Vec<usize> = (0..p.blocks.len())
++            .filter(|&b| {
++                p.blocks[b].insts.iter().any(|i| {
++                    i.name() == "s_sendmsg"
++                        && matches!(i.fields, Fields::Sopp { imm } if imm & 0xF == GS_ALLOC_REQ)
++                })
++            })
++            .collect();
++        let all = all_lane_blocks(&st);
++        let found = find_mesh_alloc(&p, &io, &order, &index, &idom, &alloc, all.as_deref(), &HashMap::new());
++        let found = found.expect("dynamic GS_ALLOC_REQ counts must be recovered");
++        assert!(found.oor_scc.is_some(), "Xbox OOR wrapper must be unwrapped to zero-alloc");
++        let parts = Parts {
++            native: &native,
++            p: &p,
++            st: &st,
++            io: &io,
++            res: &res,
++            inputs: Vec::new(),
++            outputs: vec![SigElement {
++                name: "SV_Position".into(),
++                index: 0,
++                kind: 3,
++                comp: 9,
++                interp: 0,
++                row: Some(0),
++                col: 0,
++                cols: 4,
++                usage: 0xF,
++                half: false,
++            }],
++            prims: Vec::new(),
++            mesh_stride: 128,
++        };
++        let out = lower(&parts).expect("mesh shader with dynamic counts and SV_CullPrimitive lowers");
++        let c = crate::Container::parse(&out.dxil).expect("valid DXBC container");
++        let psg1 = c.part(crate::FourCC::PSG1).expect("PSG1 present");
++        assert!(
++            psg1.data.windows(16).any(|w| w == b"SV_CullPrimitive"),
++            "PSG1 must declare SV_CullPrimitive"
++        );
++    }
+ }
+diff --git a/crates/victory-shader/src/fork.rs b/crates/victory-shader/src/fork.rs
+index 9ab710d..c98fb20 100644
+--- a/crates/victory-shader/src/fork.rs
++++ b/crates/victory-shader/src/fork.rs
+@@ -51,4 +51,8 @@
+ //! records written at view creation (11 SALU branch-free `record_carried`), and
+ //! branch-free direct `word3 & RECORD_SLOTS` resolution in `record_slot` backed by
+ //! L1-buffered `records::round` / `init_heap_copy` / `beside`.
+-pub const FORK_TRANSLATOR_REVISION: u32 = 7;
++//! 8: Stage 5 dynamic mesh output counts and hardware primitive culling: emit
++//! `SV_CullPrimitive` (`null_prim` bit 31 in GFX11 `exp prim`, 0 LDS) for culled
++//! and unwritten primitives, and recover runtime `(nv, np)` + OOR zero-alloc
++//! directly from `s_sendmsg(GS_ALLOC_REQ)` instead of hardcoding `max_vertices/max_primitives`.
++pub const FORK_TRANSLATOR_REVISION: u32 = 8;

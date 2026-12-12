@@ -16,7 +16,7 @@
     <p>
       It inspects shader and pipeline cache health with safe pruning that always protects your active
       pipeline cache, detects your GPU, CPU, RAM, and display for strictly opt-in setting recommendations,
-      and checks hourly whether your repository checkout is up to date.
+      and checks at startup (plus after play/build runs and before diagnostic reports, with no periodic background polling during play) whether your repository checkout is up to date.
     </p>
     <p>
       It can run the game inside gamescope, and when something goes wrong it collects every log and
@@ -50,7 +50,57 @@
   <content_rating type="oars-1.1" />
 
   <releases>
-    <release version="@VERSION@" date="2026-12-08">
+    <release version="@VERSION@" date="2026-12-12">
+      <description>
+        <p>Auto-detect 8 GB AMD GPUs with a pre-tuned Series S compact VRAM profile (Title VRAM cap 1024 MiB, Texture VRAM soft/hard limits 80%/86% with line eviction, Mip Drop 1, RT and Frame Generation off without forcing a shader re-warm), expose the VRAM budget switches in Game Settings, and proactively flag existing 8 GB users after updating Xmemlauncher with a one-time side-by-side review prompt.</p>
+      </description>
+    </release>
+    <release version="0.3.0" date="2026-12-11">
+      <description>
+        <p>Add a native Benchmarks tab modeled after GNOME Resources and Mission Center: run automated benchmarks with your own run.conf (My Config), BuildWatch 1440p, or PortWatch 4K presets; monitor live 1 Hz GPU telemetry sparklines and real-time FPS progress; inspect interactive FPS, frame time, CPU vs GPU breakdown, draw count, percentile, VRAM, GPU load, power, and clock graphs; compare saved runs side-by-side with signed deltas and dashed overlay curves; view captured benchmark screenshots in a lightbox; and export BuildWatch JSON, plain text, or Markdown summaries.</p>
+      </description>
+    </release>
+    <release version="0.2.9" date="2026-12-11">
+      <description>
+        <p>Add optional Native Wayland, Wayland Primary Monitor, VRR present mode, and HDR guidance in Upscaling and Display; add Intel XeSS and hardware VRS settings; classify Phoenix integrated GPUs as RDNA 3; improve GPU fault and Gamescope exit diagnostics; and fix HWRT shader-log detection when ./run.sh shaders is run from the terminal.</p>
+      </description>
+    </release>
+    <release version="0.2.8" date="2026-12-11">
+      <description>
+        <p>Fix shader cache staleness getting stuck in a Translate Shaders loop after switching back from unstable to main: inspect coexisting multi-branch VSH2 shader sets across bucket modification times, read the victory shaders completion marker and log line, and serialize step stamp writes across queued preparation steps.</p>
+      </description>
+    </release>
+    <release version="0.2.7" date="2026-12-10">
+      <description>
+        <p>Switch Quality Preset automatically to Custom when any preset-controlled setting is edited, materializing the remaining preset values into run.conf so overrides (including turning off FSR 4) take effect cleanly without silent preset inheritance. Selecting a named preset now cleanly resets previous preset overrides, and preset-owned rows visibly display their active preset values.</p>
+      </description>
+    </release>
+    <release version="0.2.6" date="2026-12-10">
+      <description>
+        <p>Add an optional --play (-p) command-line flag and desktop right-click action ("Play VIctory Immediately") to boot the game directly with your saved repository, Gamescope, and Nix shell settings without opening the launcher window. Supports --run-stale, --no-gamescope, --repo, --dry-run, and optional KEY=VALUE overrides.</p>
+      </description>
+    </release>
+    <release version="0.2.5" date="2026-12-09">
+      <description>
+        <p>Track Hardware Ray Tracing shader and pipeline caches separately so enabling Hardware RT automatically flags HWRT shader translation and pipeline warming on Play &amp; Status and protects both standard and HWRT pipeline caches during cache pruning. Add clear broken-feature warnings and one-click Disable HDR actions wherever HDR is configured (Game Settings, Gamescope, and Play &amp; Status).</p>
+      </description>
+    </release>
+    <release version="0.2.4" date="2026-12-09">
+      <description>
+        <p>Remove periodic background repository update polling so Xmemlauncher never runs timed git checks while playing; updates are checked at startup, after play or build sessions exit, before diagnostic reports, and on demand via Check Now.</p>
+      </description>
+    </release>
+    <release version="0.2.3" date="2026-12-09">
+      <description>
+        <p>Check for repository updates every 10 minutes, automatically right after play or build tasks finish, and right before showing a diagnostic report (with a one-click Pull Update First option when your checkout is behind upstream). Also ships updated settings descriptions for Direct GPU Descriptors, 1440p 4K interface plane defaults, and movie skipping.</p>
+      </description>
+    </release>
+    <release version="0.2.2" date="2026-12-08">
+      <description>
+        <p>Add Release Branch switching (Main, Test, and Unstable automatically once published on GitHub), repeatable one-commit Revert to Previous Version and Return to Branch controls on the Play &amp; Status home screen, plus automatic setup freshness checks for patched Mesa, vkd3d-proton, core DLLs, Wine prefix, FSR 4, VIctory binary, shaders, and GPU pipelines with one-click Run Needed Steps.</p>
+      </description>
+    </release>
+    <release version="0.2.1" date="2026-12-08">
       <description>
         <p>Expose Built-in Render Scale (VICTORY_RENDER_SCALE, 1.0 for true native resolution) in Game Settings, refresh hardware recommendations and presets against latest benchmarks, and fix stale default descriptions.</p>
       </description>

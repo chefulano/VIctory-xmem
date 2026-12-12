@@ -23,8 +23,8 @@ const ROUTE_WAIT: Duration = Duration::from_secs(600);
 struct Run {
     /// The first frame presented, while waiting for the route.
     first: Option<Instant>,
+    world: Option<Instant>,
     started: Option<Instant>,
-    world_started: Option<Instant>,
     last: Option<Instant>,
     sampled: Option<Instant>,
     frames: Recorder,
@@ -110,38 +110,12 @@ fn with<T>(f: impl FnOnce(&mut Run) -> T) -> T {
     f(run.get_or_insert_with(Run::default))
 }
 
-fn target_world_seconds() -> Option<u64> {
-    static WORLD_SECONDS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    *WORLD_SECONDS.get_or_init(bench::world_seconds)
-}
-
-/// Marks the first in-world frame (`draws >= 500`) for world-anchored runs.
-pub(crate) fn mark_world_start() {
-    if !bench::running() {
-        return;
-    }
-    let now = Instant::now();
-    with(|r| {
-        if r.world_started.is_none() {
-            r.world_started = Some(now);
-            r.frames.mark_world_start();
-        }
-    });
-}
-
 /// Whether the frame being presented is the run's last.
 pub(crate) fn due() -> bool {
     if !bench::running() {
         return false;
     }
-    if let Some(secs) = target_world_seconds() {
-        let time = Duration::from_secs(secs);
-        if bench::route().is_some() {
-            return with(|r| r.started.is_some_and(|s| s.elapsed() >= time));
-        }
-        return with(|r| r.world_started.is_some_and(|s| s.elapsed() >= time));
-    }
-    let time = Duration::from_secs(60 * bench::minutes());
+    let time = Duration::from_secs(bench::world_seconds().unwrap_or_else(|| 60 * bench::minutes()));
     with(|r| r.started.is_some_and(|s| s.elapsed() >= time))
 }
 
@@ -154,6 +128,19 @@ pub(crate) fn presented(memory: impl FnOnce() -> (u64, u64)) {
     let now = Instant::now();
     let route = bench::route();
     with(|r| {
+        if r.world.is_none() {
+            let draws = bench::frame_draws();
+            if draws >= 500 {
+                r.world = Some(now);
+                tracing::info!("benchmark: world_start draws={draws}");
+            } else if route.is_none() && bench::world_seconds().is_some() {
+                if now.duration_since(*r.first.get_or_insert(now)) >= ROUTE_WAIT {
+                    tracing::error!("benchmark: timed out waiting for the first world frame");
+                    std::process::exit(1);
+                }
+                return;
+            }
+        }
         if r.started.is_none() {
             if route.is_some() {
                 match bench::route_state() {
@@ -309,35 +296,23 @@ pub(crate) fn finish(shot: Option<ReadBack>) -> ! {
                 text.push_str("route_invalid=1\n");
             }
         }
-        if let Some((world, started)) = r.world_started.zip(r.started) {
-            let world_start_s = world.saturating_duration_since(started).as_secs_f64();
-            text.push_str(&format!("world_start_s={world_start_s:.1}
-"));
+        if let Some(seconds) = bench::world_seconds() {
+            text.push_str(&format!("world_seconds={seconds}\n"));
+            if let Some((world, first)) = r.world.zip(r.first.or(r.started)) {
+                let offset = world.saturating_duration_since(first).as_secs_f64();
+                text.push_str(&format!("world_start_s={offset:.1}\n"));
+            }
         }
-        if let Some(secs) = target_world_seconds() {
-            text.push_str(&format!("world_seconds={secs}
-"));
-        }
-        let (summary, skip, end) = if accounting.ran {
-            (
-                r.frames.summary_between(accounting.skip, accounting.end),
-                accounting.skip,
-                accounting.end,
-            )
-        } else if let Some(secs) = target_world_seconds() {
-            let world_offset = r
-                .world_started
-                .zip(r.started)
-                .map_or(0.0, |(w, s)| w.saturating_duration_since(s).as_secs_f64());
-            (
-                r.frames.summary_world(secs),
-                world_offset + Recorder::world_skip_seconds(secs),
-                None,
-            )
+        let (skip, end) = if accounting.ran {
+            (accounting.skip, accounting.end)
+        } else if let Some(seconds) = bench::world_seconds().filter(|_| route.is_none()) {
+            let skip = bench::world_skip_seconds(seconds);
+            text.push_str(&format!("world_skip={skip}\n"));
+            (skip, None)
         } else {
-            let skip = r.frames.default_skip();
-            (r.frames.summary_between(skip, None), skip, None)
+            (r.frames.default_skip(), None)
         };
+        let summary = r.frames.summary_between(skip, end);
         if let Some(s) = summary {
             text.push_str(&format!(
                 "seconds={:.0}\nframes={}\naverage={:.1}\nlow_1pct={:.1}\nlow_01pct={:.1}\nmin_equiv={:.1}\nlowest={:.1}\nhighest={:.1}\nmedian_ms={:.1}\np90_ms={:.1}\np95_ms={:.1}\np99_ms={:.1}\nlongest_ms={:.1}\nover_50ms={}\nover_100ms={}\n",

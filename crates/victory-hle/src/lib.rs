@@ -17,12 +17,31 @@ mod image_watch;
 pub use victory_gpu::frame_phase;
 pub use victory_gpu::frames_begun;
 #[cfg(windows)]
+pub fn install_presenter_window_handler() {
+    victory_gpu::on_presenter_message(Some(modules::gameinput::presenter_window_message));
+}
+#[cfg(windows)]
 pub use victory_gpu::node_probe;
 
+#[cfg(windows)]
+pub mod mapmouse;
 pub mod modules;
+#[cfg(windows)]
+pub mod mousehook;
 pub mod rainrange;
 mod registry;
 pub mod runtime;
+#[cfg(windows)]
+pub mod vehicle;
+
+/// Logs and aborts if an `after_stub` hook returns with an empty call stack
+/// (indicates stack corruption or unmatched hook return).
+#[cfg(windows)]
+pub(crate) fn hook_return_lost(hook: &str) -> ! {
+    tracing::error!(hook, "hook return stack empty; aborting");
+    victory_loader::log_crash(&format!("hook return stack empty in {hook}"));
+    std::process::abort();
+}
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
@@ -37,6 +56,13 @@ pub use victory_gpu::pipeline::known as known_pipelines;
 pub use victory_gpu::port_descriptors;
 #[cfg(windows)]
 pub use victory_gpu::um::require as require_unified_memory;
+
+/// Resolves the default `VICTORY_HW_RT` mode against host DXR 1.1 capability
+/// before shader translation or HWRT runtime initialization reads it.
+pub fn resolve_hw_rt_default() {
+    #[cfg(windows)]
+    victory_gpu::hwrt::resolve_default();
+}
 
 use victory_loader::{ImportResolver, Provenance, Resolution};
 use victory_pe::ImportSymbol;

@@ -51,6 +51,12 @@ _AMD_DEVICE_TABLE: dict[str, tuple[GpuArch, str]] = {
     "0x7470": (GpuArch.RDNA3, "AMD Radeon PRO W7700"),
     "0x7480": (GpuArch.RDNA3, "AMD Radeon RX 7600 / 7600 XT"),
     "0x7483": (GpuArch.RDNA3, "AMD Radeon RX 7600M / 7700S"),
+    # RDNA 3 APUs (Phoenix / Phoenix 2)
+    "0x15bf": (GpuArch.RDNA3, "AMD Radeon 740M / 760M / 780M"),
+    "0x15c8": (GpuArch.RDNA3, "AMD Radeon 740M"),
+    # RDNA 3.5 APUs (GFX1150 / GFX1151)
+    "0x150e": (GpuArch.RDNA3, "AMD Radeon 880M / 890M"),
+    "0x1586": (GpuArch.RDNA3, "AMD Radeon 8050S / 8060S"),
     # RDNA 2 (Navi 21 / 22 / 23 / 24)
     "0x73a5": (GpuArch.RDNA2, "AMD Radeon RX 6950 XT"),
     "0x73bf": (GpuArch.RDNA2, "AMD Radeon RX 6800 / 6800 XT / 6900 XT"),
@@ -67,6 +73,7 @@ _AMD_IGPU_IDS: frozenset[str] = frozenset(
         "0x15bf",  # Phoenix
         "0x15c8",  # Phoenix 2
         "0x150e",  # Strix Point
+        "0x1586",  # Strix Halo
         "0x1681",  # Rembrandt
         "0x1638",  # Cezanne
         "0x1636",  # Renoir
@@ -167,7 +174,7 @@ def classify_amd_arch(device_id: str, model_name: str = "") -> GpuArch:
     upper = model_name.upper()
     if any(tok in upper for tok in ("NAVI 48", "NAVI48", "NAVI 44", "NAVI44", "GFX12", "RX 90")):
         return GpuArch.RDNA4
-    if any(tok in upper for tok in ("NAVI 31", "NAVI31", "NAVI 32", "NAVI32", "NAVI 33", "NAVI33", "GFX11", "RX 7")):
+    if any(tok in upper for tok in ("NAVI 31", "NAVI31", "NAVI 32", "NAVI32", "NAVI 33", "NAVI33", "GFX11", "RX 7", "STRIX POINT", "STRIX HALO", "RADEON 880M", "RADEON 890M", "RADEON 8050S", "RADEON 8060S")):
         return GpuArch.RDNA3
     if any(tok in upper for tok in ("NAVI 21", "NAVI21", "NAVI 22", "NAVI22", "NAVI 23", "NAVI23", "NAVI 24", "NAVI24", "RX 6")):
         return GpuArch.RDNA2

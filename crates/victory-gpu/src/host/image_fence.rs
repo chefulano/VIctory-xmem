@@ -6,7 +6,9 @@ use std::sync::atomic::{
 };
 use std::sync::{LazyLock, Mutex};
 use windows::Win32::Foundation::HANDLE;
-use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DIMENSION_BUFFER, ID3D12Resource};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_RESOURCE_DIMENSION_BUFFER, ID3D12Heap, ID3D12Resource,
+};
 use windows::core::Interface;
 
 /// Which newly allocated committed resources must wait on in-flight graphics
@@ -92,7 +94,7 @@ impl BirthTable {
         true
     }
 
-    fn lookup(&self, raw: usize, last_done: u64, require_guarded: bool) -> Option<u64> {
+    fn lookup_entry(&self, raw: usize, last_done: u64) -> Option<(u64, bool)> {
         if self.latest.load(Acquire) <= last_done {
             return None;
         }
@@ -102,10 +104,15 @@ impl BirthTable {
             .unwrap_or_else(|e| e.into_inner())
             .get(&raw)
             .copied()?;
+        (cut > last_done).then_some((cut, guarded))
+    }
+
+    fn lookup(&self, raw: usize, last_done: u64, require_guarded: bool) -> Option<u64> {
+        let (cut, guarded) = self.lookup_entry(raw, last_done)?;
         if require_guarded && !guarded {
             return None;
         }
-        (cut > last_done).then_some(cut)
+        Some(cut)
     }
 
     /// Removes `raw` once `completed` has reached its recorded birth cut (after
@@ -154,12 +161,47 @@ pub(super) fn allocated(object: &impl Interface) {
     if cut <= completed {
         return;
     }
-    let Ok(resource) = object.cast::<ID3D12Resource>() else {
+    let (raw, is_buffer) = if let Ok(resource) = object.cast::<ID3D12Resource>() {
+        let is_buffer =
+            unsafe { resource.GetDesc() }.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
+        (resource.as_raw() as usize, is_buffer)
+    } else if let Ok(heap) = object.cast::<ID3D12Heap>() {
+        (heap.as_raw() as usize, false)
+    } else {
         return;
     };
-    let is_buffer = unsafe { resource.GetDesc() }.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
     let guarded = pol.guards(is_buffer);
     if !guarded && !audit {
+        return;
+    }
+    if BIRTH.record(raw, cut, completed, guarded) {
+        STATS[0].fetch_add(1, Relaxed);
+    }
+}
+
+/// Propagates an unripe backing `ID3D12Heap`'s birth cut onto a newly created
+/// placed `ID3D12Resource` so `image_fence::before` waits for the heap's VM
+/// publication when image fencing is active (or records it under audit).
+pub(crate) fn placed_from(resource: &ID3D12Resource, heap: &ID3D12Heap) {
+    let pol = policy();
+    let audit = *AUDIT;
+    if !pol.any() && !audit {
+        return;
+    }
+    let last = DONE.load(Acquire);
+    let heap_raw = heap.as_raw() as usize;
+    let Some((cut, guarded)) = BIRTH.lookup_entry(heap_raw, last) else {
+        return;
+    };
+    if !guarded && !audit {
+        return;
+    }
+    let Some(host) = super::HOST.get().and_then(Option::as_ref) else {
+        return;
+    };
+    let completed = done(host);
+    if cut <= completed {
+        BIRTH.clear_settled(heap_raw, completed);
         return;
     }
     if BIRTH.record(resource.as_raw() as usize, cut, completed, guarded) {
@@ -309,6 +351,21 @@ mod tests {
         assert_eq!(table.lookup(buf, 15, true), Some(20));
         table.clear_settled(buf, 20);
         assert_eq!(table.lookup(buf, 15, true), None);
+    }
+
+    #[test]
+    fn birth_table_lookup_entry_supports_heap_to_placed_inheritance() {
+        let table = BirthTable::new();
+        let heap = 0x3000_0000usize;
+        let tex = 0x3000_1000usize;
+
+        assert!(table.record(heap, 42, 40, true));
+        let (cut, guarded) = table.lookup_entry(heap, 40).expect("unripe heap present");
+        assert_eq!((cut, guarded), (42, true));
+        assert!(table.record(tex, cut, 40, guarded));
+        assert_eq!(table.lookup(tex, 40, true), Some(42));
+        assert_eq!(table.lookup(tex, 42, true), None);
+        assert_eq!(table.lookup_entry(heap, 42), None);
     }
 
     #[test]

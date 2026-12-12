@@ -24,6 +24,7 @@ fi
 if [ -f "$dir/bench_stats.txt" ]; then
   crashes="none in this run"
   played="${VICTORY_BENCH_MINUTES:-5} min"
+  if [ -n "${s[world_seconds]:-}" ]; then played="${s[world_seconds]} s"; fi
   run_finished=1
 else
   played="the run did not finish: fill in how long you played"
@@ -34,6 +35,8 @@ fi
 
 format_fsr_preset() {
   case "${1,,}" in
+    aa) echo "Native AA" ;;
+    ultra-quality) echo "Ultra Quality" ;;
     quality) echo "Quality" ;;
     balanced) echo "Balanced" ;;
     performance) echo "Performance" ;;
@@ -52,8 +55,17 @@ else
 fi
 
 if [ "$profile" = "custom" ]; then
+  xess_preset=$(format_fsr_preset "${VICTORY_XESS:-}")
   fsr_preset=$(format_fsr_preset "${VICTORY_FSR:-}")
-  if [ "$fsr_preset" != "Off" ]; then
+  if [ "$xess_preset" != "Off" ]; then
+    fsr="Intel XeSS, $xess_preset"
+    upscaler_bw="XeSS $xess_preset"
+    notes_upscaler="XeSS $xess_preset"
+  elif [ "${VICTORY_XESS_HOST:-0}" = 1 ]; then
+    fsr="Intel XeSS host (render scale ${VICTORY_RENDER_SCALE:-default})"
+    upscaler_bw="XeSS Host (scale ${VICTORY_RENDER_SCALE:-default})"
+    notes_upscaler="XeSS Host"
+  elif [ "$fsr_preset" != "Off" ]; then
     fsr="FSR (FSR 4), $fsr_preset"
     upscaler_bw="FSR 4 $fsr_preset"
     notes_upscaler="FSR 4 $fsr_preset"
@@ -88,7 +100,12 @@ else
 fi
 
 fsr_invalid=0
-if grep -q '^VICTORY_FSR=' "$root/local/attention" 2>/dev/null; then
+if grep -q '^VICTORY_XESS=' "$root/local/attention" 2>/dev/null; then
+  xess_reason=$(sed -n 's/^VICTORY_XESS=//p' "$root/local/attention")
+  fsr="INVALID RUN: XeSS was turned off ($xess_reason)"
+  upscaler_bw="INVALID: XeSS turned off ($xess_reason)"
+  fsr_invalid=1
+elif grep -q '^VICTORY_FSR=' "$root/local/attention" 2>/dev/null; then
   fsr_reason=$(sed -n 's/^VICTORY_FSR=//p' "$root/local/attention")
   fsr="INVALID RUN: FSR 4 was turned off ($fsr_reason)"
   upscaler_bw="INVALID: FSR 4 turned off ($fsr_reason)"
@@ -205,6 +222,7 @@ elif [ "${s[route_failed]:-0}" = 1 ]; then
   shared_banner=""
 else
   measured_note="the first minute is left out of runs of 2 min or more"
+  if [ -n "${s[world_skip]:-}" ]; then measured_note="the first ${s[world_skip]} s after world start are left out"; fi
   route_display="none (free roam)"
   shared_banner=""
 fi
@@ -470,6 +488,7 @@ valid = (
 )
 
 minutes = os.environ.get("BW_MINUTES", "5")
+duration = f"{stats['world_seconds']}-Second" if stats.get("world_seconds") else f"{minutes}-Minute"
 if seconds is not None:
     mins_whole, secs_rem = divmod(seconds, 60)
     if secs_rem == 0 and mins_whole > 0:
@@ -568,7 +587,7 @@ if vram_gb is not None and ram_gb is not None:
     note_parts.append(f"Peak {vram_gb:.1f} GB VRAM, {ram_gb:.1f} GB process RAM.")
 
 payload = {
-    "title": f"VIctory-xmem – GTA VI {minutes}-Minute Benchmark ({os.environ['BW_RT_SHORT']})",
+    "title": f"VIctory-xmem – GTA VI {duration} Benchmark ({os.environ['BW_RT_SHORT']})",
     "verdict": verdict,
     "specs": {
         "consoleProfile": os.environ["BW_CONSOLE"],

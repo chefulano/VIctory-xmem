@@ -38,10 +38,11 @@ const BATCH: (u64, usize) = (16 << 20, 64);
 
 /// [`Job::copy_state`]: still queued or CPU-detiling (stealable by a direct
 /// list); committed to the copy worker for SDMA submit or abort; stolen by
-/// `listed()`.
+/// `listed()`; successfully copied.
 const COPY_OPEN: u8 = 0;
 const COPY_COMMITTED: u8 = 1;
 const COPY_STOLEN: u8 = 2;
+const COPY_DONE: u8 = 3;
 
 /// An upload on its way.
 pub(crate) struct Job {
@@ -69,7 +70,7 @@ impl Job {
             Some(then) => then.push(Box::new(f)),
             None => {
                 drop(then);
-                if self.copy.ahead.load(std::sync::atomic::Ordering::Acquire) == DONE {
+                if self.copy_state.load(std::sync::atomic::Ordering::Acquire) == COPY_DONE {
                     f();
                 } else {
                     crate::descriptor::host::remapped(
@@ -371,7 +372,10 @@ fn workers() -> Option<&'static ID3D12CommandQueue> {
                 let worker = Worker::new(&host.device, queue.clone()).ok()?;
                 std::thread::Builder::new()
                     .name(format!("uploads ahead {n}"))
-                    .spawn(move || worker.work())
+                    .spawn(move || {
+                        crate::cores::pin_background_worker("uploads ahead");
+                        worker.work();
+                    })
                     .ok()?;
             }
             Some(Queue(queue))
@@ -547,19 +551,23 @@ impl Job {
 /// uninitialized/recycled staging memory, and re-queues their texture slots.
 fn abort_jobs(jobs: Vec<Arc<Job>>) {
     for job in &jobs {
-        job.copy
-            .ahead
-            .store(NONE, std::sync::atomic::Ordering::Release);
         BYTES.fetch_sub(job.staging.read as u64, Relaxed);
-        crate::descriptor::host::remapped(job.staging.memory as usize, job.staging.read);
+        let _ = job.then.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
     {
         let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
-        way.retain(|(serial, _)| !jobs.iter().any(|job| job.copy.serial == *serial));
+        way.retain(|(_, candidate)| !jobs.iter().any(|job| Arc::ptr_eq(job, candidate)));
+        // A retry can claim the copy as soon as it sees NONE. Retire the
+        // failed jobs before allowing any such retry to register.
+        for job in &jobs {
+            job.copy
+                .ahead
+                .store(NONE, std::sync::atomic::Ordering::Release);
+        }
         LANDED.notify_all();
     }
     for job in &jobs {
-        let _ = job.then.lock().unwrap_or_else(|e| e.into_inner()).take();
+        crate::descriptor::host::remapped(job.staging.memory as usize, job.staging.read);
     }
 }
 
@@ -578,6 +586,8 @@ fn finish(jobs: Vec<Arc<Job>>) {
         job.copy
             .ahead
             .store(DONE, std::sync::atomic::Ordering::Release);
+        job.copy_state
+            .store(COPY_DONE, std::sync::atomic::Ordering::Release);
         if super::ledger::on() {
             super::ledger::filled(&job.staging);
         }
@@ -587,7 +597,12 @@ fn finish(jobs: Vec<Arc<Job>>) {
         if sharpened
             || (job.staging.first == job.staging.level0 && job.copy.grown.swap(false, Relaxed))
         {
-            crate::descriptor::host::levels_changed(job.staging.memory as u64);
+            let after = job.begun_before();
+            if after != 0 {
+                crate::descriptor::host::levels_changed_at(job.staging.memory as u64, after);
+            } else {
+                crate::descriptor::host::levels_changed(job.staging.memory as u64);
+            }
         }
         BYTES.fetch_sub(job.staging.read as u64, Relaxed);
     }
@@ -686,8 +701,19 @@ mod tests {
         }
         assert!(!there(texture));
         assert_eq!(copy.landed_first_mip(), None);
+        let Some(Taken::New(aborted)) = claim(texture, 0, u64::MAX, 0) else {
+            panic!("initial upload was not taken");
+        };
+        aborted.copy_state.store(COPY_COMMITTED, Relaxed);
+        let (stale, acknowledgement) = std::sync::mpsc::channel();
+        aborted.then(move || stale.send(()).unwrap());
+        abort_jobs(vec![aborted.clone()]);
+        assert_eq!(
+            acknowledgement.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        );
         let Some(Taken::New(job)) = claim(texture, 0, u64::MAX, 0) else {
-            panic!("not taken")
+            panic!("upload retry was not taken");
         };
         let (told, heard) = std::sync::mpsc::channel();
         let also = told.clone();
@@ -702,6 +728,14 @@ mod tests {
         assert_eq!(
             (heard.recv_timeout(wait), heard.recv_timeout(wait)),
             (Ok(1), Ok(2))
+        );
+        // The retry finished on the same host copy. A late attachment to
+        // the aborted job must never be treated as that retry's callback.
+        let (stale, acknowledgement) = std::sync::mpsc::channel();
+        aborted.then(move || stale.send(()).unwrap());
+        assert_eq!(
+            acknowledgement.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
         );
         // Once the first upload has landed, async SDMA never re-uploads into
         // the live copy (even after `unstage`); later updates go through a

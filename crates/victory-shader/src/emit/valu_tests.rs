@@ -2300,6 +2300,93 @@ fn v_cmp_class_f16_matches_rdna2() {
 }
 
 #[test]
+fn v_cmp_class_f32_and_f16_constant_masks_match_rdna2() {
+    let masks: &[u32] = &[
+        0x000, // none
+        0x3FF, // all
+        0x204, // ±inf (symmetric 1-interval equality)
+        0x003, // NaN (symmetric 1-interval upper)
+        0x207, // !finite (symmetric 1-interval upper)
+        0x1F8, // finite (symmetric 1-interval lower)
+        0x060, // ±0 (symmetric 1-interval equality)
+        0x0F0, // ±0 | ±denorm (symmetric 1-interval lower)
+        0x108, // ±normal (symmetric 1-interval middle)
+        0x30C, // ±normal | ±inf (symmetric 1-interval middle)
+        0x1FB, // !±inf (symmetric complement 1-interval)
+        0x264, // ±0 | ±inf (symmetric 2-interval)
+        0x168, // ±0 | ±normal (symmetric 2-interval)
+        0x29B, // complement of ±0 | ±normal (symmetric 2-interval complement)
+        0x200, // +inf (asymmetric 1-interval)
+        0x004, // -inf (asymmetric 1-interval)
+        0x040, // +0 (asymmetric 1-interval)
+        0x020, // -0 (asymmetric 1-interval)
+        0x03C, // negative finite/inf (asymmetric 1-interval)
+        0x3C0, // positive finite/inf (asymmetric 1-interval)
+        0x3FF ^ 0x200, // !+inf (asymmetric 1-interval complement)
+        0x200 | 0x040, // +0 | +inf (asymmetric 2-interval)
+        0x001, // sNaN only (fallback path)
+        0x002, // qNaN only (fallback path)
+    ];
+
+    let f32_classes: &[(u32, u32)] = &[
+        (0x7F80_0001, 0), // +sNaN
+        (0xFFBF_FFFF, 0), // -sNaN
+        (0x7FC0_0000, 1), // +qNaN
+        (0xFFFF_FFFF, 1), // -qNaN
+        (0xFF80_0000, 2), // -inf
+        (0xBF80_0000, 3), // -1.0
+        (0x8000_0001, 4), // -denorm
+        (0x8000_0000, 5), // -0.0
+        (0x0000_0000, 6), // +0.0
+        (0x0000_0001, 7), // +denorm
+        (0x3F80_0000, 8), // +1.0
+        (0x7F80_0000, 9), // +inf
+    ];
+    let f32_inputs: Vec<[u32; 4]> = f32_classes.iter().map(|&(b, _)| [b, 0, 0, 0]).collect();
+
+    let f16_classes: &[(u32, u32)] = &[
+        (0x7C01, 0),
+        (0xFDFF, 0),
+        (0x7E00, 1),
+        (0xFE01, 1),
+        (0xFC00, 2),
+        (0xBC00, 3),
+        (0x8001, 4),
+        (0x8000, 5),
+        (0x0000, 6),
+        (0x0001, 7),
+        (0x3C00, 8),
+        (0x7C00, 9),
+    ];
+    let f16_inputs: Vec<[u32; 4]> = f16_classes.iter().map(|&(b, _)| [b, 0, 0, 0]).collect();
+
+    for &mask in masks {
+        let [w0, w1] = vop3(0x088, 6, vgpr(1), 0xFF, 0);
+        let [c0, c1] = vop3(0x101, 0, 0x80, 0x81, sgpr(6));
+        let shader32 = build_valu_cs(&[w0, w1, mask, c0, c1]);
+        run_cases(&shader32, &f32_inputs, |backend, i, inp, got| {
+            let want = u32::from((mask >> f32_classes[i].1) & 1 != 0);
+            assert_eq!(
+                got, want,
+                "{backend}: v_cmp_class_f32({:#010x}, {mask:#05x}) = {got}, want {want}",
+                inp[0],
+            );
+        });
+
+        let [h0, h1] = vop3(0x08f, 6, vgpr(1), 0xFF, 0);
+        let shader16 = build_valu_cs(&[h0, h1, mask, c0, c1]);
+        run_cases(&shader16, &f16_inputs, |backend, i, inp, got| {
+            let want = u32::from((mask >> f16_classes[i].1) & 1 != 0);
+            assert_eq!(
+                got, want,
+                "{backend}: v_cmp_class_f16({:#06x}, {mask:#05x}) = {got}, want {want}",
+                inp[0],
+            );
+        });
+    }
+}
+
+#[test]
 fn v_cmp_class_f64_matches_rdna2() {
     // v_cmp_class_f64_e64 s6, v[1:2], v3; turn its result into a stored 0 or 1.
     let cmp = vop3(0x0a8, 6, vgpr(1), vgpr(3), 0x80);
@@ -2878,4 +2965,858 @@ fn v_mul_legacy_f32_treats_denormals_as_zero() {
             inp[0], inp[1],
         );
     });
+}
+
+#[test]
+fn stage9_rdna_trig_legacy_fmad_legacy_mul_and_lds_sink_match_hardware() {
+    let f = f32::to_bits;
+    lower::TEST_RDNA.set(Some(super::rdna::ALL));
+    let sin_shader = build_valu_cs(&[vop1(0x035, 0, vgpr(1))]);
+    let cos_shader = build_valu_cs(&[vop1(0x036, 0, vgpr(1))]);
+    let mad_shader = build_valu_cs(&vop3(0x140, 0, vgpr(1), vgpr(2), vgpr(3)));
+    let mac_shader = build_valu_cs(&[vop2(0x06, 3, vgpr(1), 2), vop1(0x001, 0, vgpr(3))]);
+    let mul_shader = build_valu_cs(&vop3(0x107, 0, vgpr(1), vgpr(2), vgpr(0)));
+    // Branchless VICTORY_LDS_BOUNDS sink: 512 bytes = 128 title dwords, sink at dword 128.
+    // v5 = 508 (last valid dword); LDS[508] = v3; LDS[v1] = v2; v0 = LDS[v4].
+    let mut lds_body = vec![vop1(0x001, 5, 255), 508];
+    lds_body.extend(ds(DS_WRITE_B32, 0, 5, 3));
+    lds_body.extend(ds(DS_WRITE_B32, 0, 1, 2));
+    lds_body.extend(ds(DS_READ_B32, 0, 4, 0));
+    let lds_sink_shader = build_cs(&lds_body, 1, 512);
+    lower::TEST_RDNA.set(None);
+
+    // 1. RDNA trig_turns (v_sin_f32 / v_cos_f32)
+    let half_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
+    let sin_cases: &[(u32, Option<f32>, Option<u32>)] = &[
+        (0x0000_0000, Some(0.0), Some(0x0000_0000)),
+        (0x8000_0000, Some(-0.0), Some(0x8000_0000)),
+        (f(0.25), Some(1.0), None),
+        (f(0.5), Some(0.0), Some(0x0000_0000)),
+        (f(255.0), Some(0.0), Some(0x0000_0000)),
+        (f(255.5), Some(0.0), Some(0x0000_0000)),
+        (f(255.25), Some(1.0), None),
+        (f(10_000.125), Some(half_sqrt2), None),
+        (f(f32::INFINITY), None, None),
+        (f(f32::NEG_INFINITY), None, None),
+        (f(f32::NAN), None, None),
+    ];
+    let sin_in: Vec<[u32; 4]> = sin_cases.iter().map(|&(x, _, _)| [x, 0, 0, 0]).collect();
+    run_cases_on(&sin_shader, &sin_in, &[("hardware", false)], |b, i, inp, got| {
+        let (_, approx, exact) = sin_cases[i];
+        if let Some(w) = exact {
+            assert_eq!(got, w, "{b}: rdna v_sin_f32({:#010x}) = {got:#010x}, want {w:#010x}", inp[0]);
+        } else if let Some(w) = approx {
+            let gf = f32::from_bits(got);
+            assert!((gf - w).abs() < 1e-5, "{b}: rdna v_sin_f32({}) = {gf}, want {w}", f32::from_bits(inp[0]));
+        } else {
+            assert!(f32::from_bits(got).is_nan(), "{b}: rdna v_sin_f32({}) = {got:#010x}, want NaN", f32::from_bits(inp[0]));
+        }
+    });
+    let cos_cases: &[(u32, Option<f32>, Option<u32>)] = &[
+        (f(0.0), Some(1.0), None),
+        (f(0.25), Some(0.0), Some(0x0000_0000)),
+        (f(255.0), Some(1.0), None),
+        (f(255.25), Some(0.0), Some(0x0000_0000)),
+        (f(255.5), Some(-1.0), None),
+        (f(-255.5), Some(-1.0), None),
+        (f(10_000.125), Some(half_sqrt2), None),
+        (f(f32::INFINITY), None, None),
+        (f(f32::NAN), None, None),
+    ];
+    let cos_in: Vec<[u32; 4]> = cos_cases.iter().map(|&(x, _, _)| [x, 0, 0, 0]).collect();
+    run_cases_on(&cos_shader, &cos_in, &[("hardware", false)], |b, i, inp, got| {
+        let (_, approx, exact) = cos_cases[i];
+        if let Some(w) = exact {
+            assert_eq!(got, w, "{b}: rdna v_cos_f32({:#010x}) = {got:#010x}, want {w:#010x}", inp[0]);
+        } else if let Some(w) = approx {
+            let gf = f32::from_bits(got);
+            assert!((gf - w).abs() < 1e-5, "{b}: rdna v_cos_f32({}) = {gf}, want {w}", f32::from_bits(inp[0]));
+        } else {
+            assert!(f32::from_bits(got).is_nan(), "{b}: rdna v_cos_f32({}) = {got:#010x}, want NaN", f32::from_bits(inp[0]));
+        }
+    });
+
+    // 2. RDNA legacy_fmad (v_mad_legacy_f32 / v_mac_legacy_f32)
+    let mad_cases = [
+        [0x3f80_0001, 0x3f7f_fffe, 0xbf80_0000, 0],
+        [0x0000_0001, 0x3f80_0000, 0x0000_0000, 0],
+        [0x0000_0001, 0x7f80_0000, 0x3f80_0000, 0],
+        [0, 0x7f80_0000, 0x3f80_0000, 0],
+        [0, 0xbf80_0000, 0x8000_0000, 0],
+        [0, 0x3f80_0000, 0x0000_0001, 0],
+    ];
+    let mad_want = [
+        0xa880_0000u32,
+        0x0000_0000,
+        0x3f80_0000,
+        0x3f80_0000,
+        0x0000_0000,
+        0x0000_0000,
+    ];
+    for (name, sh) in [("v_mad_legacy_f32", &mad_shader), ("v_mac_legacy_f32", &mac_shader)] {
+        run_cases_on(sh, &mad_cases, &[("hardware", false)], |b, i, _, got| {
+            assert_eq!(got, mad_want[i], "{b}: rdna {name} case {i}: got {got:#010x}, want {:#010x}", mad_want[i]);
+        });
+    }
+
+    // 3. RDNA legacy_mul with denormals
+    let (denorm, neg_denorm, min_normal) = (0x0000_0001u32, 0x8040_0000u32, 0x0080_0000u32);
+    let mul_cases: &[(u32, u32, u32)] = &[
+        (f(0.0), f(f32::INFINITY), f(0.0)),
+        (f(-0.0), f(f32::NAN), f(0.0)),
+        (f(f32::NAN), f(0.0), f(0.0)),
+        (denorm, f(f32::INFINITY), f(0.0)),
+        (f(f32::NAN), neg_denorm, f(0.0)),
+        (denorm, f(2.0f32.powi(100)), f(0.0)),
+        (min_normal, f(2.0), f(f32::MIN_POSITIVE * 2.0)),
+        (f(1.5), f(-4.0), f(-6.0)),
+    ];
+    let mul_in: Vec<[u32; 4]> = mul_cases.iter().map(|&(a, b, _)| [a, b, 0, 0]).collect();
+    run_cases_on(&mul_shader, &mul_in, &[("hardware", false)], |b, i, inp, got| {
+        assert_eq!(got, mul_cases[i].2, "{b}: rdna v_mul_legacy_f32({:#010x}, {:#010x}) = {got:#010x}, want {:#010x}", inp[0], inp[1], mul_cases[i].2);
+    });
+
+    // 4. Branchless LDS sink: OOB writes hit sink (dword 128), never clobbering dword 127,
+    // and OOB reads return 0 (never reading back OOB sink writes).
+    let lds_cases: &[([u32; 4], u32)] = &[
+        ([512, 0xDEAD_BEEF, 0xCAFE_BABE, 508], 0xCAFE_BABE),
+        ([1024, 0xDEAD_BEEF, 0xCAFE_BABE, 508], 0xCAFE_BABE),
+        ([0xFFFF_FFF0, 0xDEAD_BEEF, 0xCAFE_BABE, 508], 0xCAFE_BABE),
+        ([512, 0xDEAD_BEEF, 0xCAFE_BABE, 512], 0x0000_0000),
+        ([508, 0xDEAD_BEEF, 0xCAFE_BABE, 508], 0xDEAD_BEEF),
+        ([0, 0x1234_5678, 0xCAFE_BABE, 0], 0x1234_5678),
+    ];
+    let lds_in: Vec<[u32; 4]> = lds_cases.iter().map(|&(c, _)| c).collect();
+    run_cases_on(&lds_sink_shader, &lds_in, &[("hardware", false)], |b, i, inp, got| {
+        assert_eq!(
+            got, lds_cases[i].1,
+            "{b}: lds_sink case {i} (write@{}, read@{}) = {got:#010x}, want {:#010x}",
+            inp[0], inp[3], lds_cases[i].1
+        );
+    });
+}
+
+/// Hardware silicon check for RDNA 3 `nan_guard` (`OEQ` + `select` +
+/// `v_maxmin_f32`) against the integer bit-twiddling path on both
+/// `NanGuard::Color16` (`exp mrt0 compr`) and `NanGuard::Color32` (`exp mrt0`)
+/// with dynamic runtime inputs.
+#[test]
+fn rdna_nan_guard_color16_and_color32_match_integer_path() {
+    use super::container::SigElement;
+    use super::host::{Draw, stub_vs};
+    if !rdna_card() {
+        eprintln!("no RDNA card; skipped");
+        return;
+    }
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else {
+        return;
+    };
+    let build_ps = |compr: bool, rdna_bits: u32| -> HostShader {
+        let mut words = vec![
+            vop1(0x001, 0, sgpr(0)),
+            vop1(0x001, 1, sgpr(1)),
+            vop1(0x001, 2, sgpr(2)),
+            vop1(0x001, 3, sgpr(3)),
+            0xF800_180F | (u32::from(compr) << 10),
+            if compr { 0x0100_0100 } else { 0x0302_0100 },
+            S_ENDPGM,
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 4,
+            layout: vec![RootParam {
+                root: RootType::Constants,
+                slot: 0,
+                user_data: 0,
+                sgprs: 4,
+                table_offset_dwords: 0,
+                base_register: 0,
+            }],
+            used: Vec::new(),
+            io: StageIo::Ps {
+                inputs: Vec::new(),
+                input_addr: 0,
+                db_shader_control: 0,
+                per_sample: false,
+                patches: Vec::new(),
+                formats: compr.then_some(crate::native::ExportFormats {
+                    col: 4,
+                    z: 0,
+                    slots: std::array::from_fn(|k| Some(k as u8)),
+                }),
+            },
+            code: words.drain(..).flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let outputs = vec![SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half: false,
+        }];
+        let p = ir::build(&native.code, false, 4).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        lower::TEST_RDNA.set(Some(rdna_bits));
+        let lowered = lower::lower(&lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs,
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .unwrap();
+        lower::TEST_RDNA.set(None);
+        HostShader {
+            stage: HwStage::Ps,
+            dxil: lowered.dxil,
+            user_data: lowered.user_data,
+            samplers: lowered.samplers,
+            static_samplers: Vec::new(),
+            root_cbvs: lowered.root_cbvs,
+            root_srvs: lowered.root_srvs,
+            root_uavs: lowered.root_uavs,
+            root_indexed_views: Vec::new(),
+            half_views: lowered.half_views,
+        }
+    };
+    let draw_pixel = |ps: &HostShader, c: [u32; 4]| -> [u32; 4] {
+        let vs = stub_vs(ps).unwrap();
+        let (root, pso) = host.pipeline(&vs, ps).unwrap();
+        let mut ud = vec![0u32; ps.user_data_dwords().max(1) as usize];
+        for u in &ps.user_data {
+            ud[u.index as usize] = c[u.dword as usize];
+        }
+        let verts: [f32; 12] = [
+            -1.0, 3.0, 0.5, 1.0,
+            -1.0, -1.0, 0.5, 1.0,
+            3.0, -1.0, 0.5, 1.0,
+        ];
+        let texels = host
+            .draw(
+                &root,
+                &pso,
+                &Draw {
+                    roots: vec![(0, Root::Constants(ud))],
+                    textures: &[],
+                    samplers: &[],
+                    vertices: &verts,
+                    stride: 16,
+                    size: (4, 4),
+                    mesh_groups: 0,
+                },
+            )
+            .unwrap();
+        texels[0].map(f32::to_bits)
+    };
+
+    // 1. Color16 (`exp mrt0 compr`) across all 16 FP16 edge encodings.
+    let ps16_int = build_ps(true, 0);
+    let ps16_rdna = build_ps(true, super::rdna::ALL);
+    assert_ne!(ps16_int.dxil, ps16_rdna.dxil, "Color16 RDNA path must differ");
+    let edges16: [u32; 16] = [
+        0x0000, 0x8000, 0x0001, 0x8001, 0x03FF, 0x0400, 0x3C00, 0x3555,
+        0xC000, 0x7BFF, 0xFBFF, 0x7C00, 0xFC00, 0x7E00, 0x7C01, 0xFFFF,
+    ];
+    for chunk in edges16.chunks_exact(4) {
+        let c = [chunk[0] | (chunk[1] << 16), chunk[2] | (chunk[3] << 16), 0, 0];
+        let a = draw_pixel(&ps16_int, c);
+        let b = draw_pixel(&ps16_rdna, c);
+        assert_eq!(a, b, "Color16 mismatch for {chunk:#06x?}: int={a:#010x?}, rdna={b:#010x?}");
+    }
+
+    // 2. Color32 (`exp mrt0`) across finite, HDR > 65024, denormal, ±Inf, and NaN.
+    let ps32_int = build_ps(false, 0);
+    let ps32_rdna = build_ps(false, super::rdna::ALL);
+    assert_ne!(ps32_int.dxil, ps32_rdna.dxil, "Color32 RDNA path must differ");
+    let edges32: [[u32; 4]; 4] = [
+        [0x0000_0000, 0x8000_0000, 0x3F00_0000, 0x3F80_0000],
+        [65024.0f32.to_bits(), (-65024.0f32).to_bits(), 65504.0f32.to_bits(), 100_000.0f32.to_bits()],
+        [(-1e10f32).to_bits(), f32::INFINITY.to_bits(), f32::NEG_INFINITY.to_bits(), 0x7FC0_0000],
+        [0x7F80_0001, 0xFFFF_FFFF, 0x0000_0001, 0x8040_0000],
+    ];
+    for c in edges32 {
+        let a = draw_pixel(&ps32_int, c);
+        let b = draw_pixel(&ps32_rdna, c);
+        assert_eq!(a, b, "Color32 mismatch for {c:#010x?}: int={a:#010x?}, rdna={b:#010x?}");
+    }
+}
+
+/// VOP3P encoding `op vdst, src0, src1, src2` with explicit packed modifiers.
+#[allow(clippy::too_many_arguments)]
+const fn vop3p(
+    op: u8,
+    vdst: u8,
+    src0: u16,
+    src1: u16,
+    src2: u16,
+    opsel: u8,
+    opsel_hi: u8,
+    neg: u8,
+    neg_hi: u8,
+    clamp: bool,
+) -> [u32; 2] {
+    [
+        (0x33 << 26)
+            | ((op as u32 & 0x7F) << 16)
+            | ((clamp as u32) << 15)
+            | (((opsel_hi as u32 >> 2) & 1) << 14)
+            | ((opsel as u32 & 7) << 11)
+            | ((neg_hi as u32 & 7) << 8)
+            | (vdst as u32),
+        ((neg as u32 & 7) << 29)
+            | ((opsel_hi as u32 & 3) << 27)
+            | ((src2 as u32 & 0x1FF) << 18)
+            | ((src1 as u32 & 0x1FF) << 9)
+            | (src0 as u32 & 0x1FF),
+    ]
+}
+
+/// Builds a 1-thread VALU compute shader with `TEST_RADV` set to `radv_bits`.
+fn build_valu_cs_radv(body: &[u32], radv_bits: u32) -> HostShader {
+    let mut words = Vec::new();
+    words.push(s_mov_b32(5, 0x80));
+    words.extend_from_slice(&s_load_dwordx4(8, 4));
+    for i in 0..4u8 {
+        words.push(vop1(0x001, i + 1, sgpr(i)));
+    }
+    words.extend_from_slice(body);
+    words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+    words.push(S_ENDPGM);
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 8,
+        layout: vec![
+            RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 4,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 1,
+            },
+        ],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        }],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 5 << 1,
+            threads: [1, 1, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let p = ir::build(&native.code, false, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    lower::TEST_RADV.set(Some(radv_bits));
+    let lowered = lower::lower(&lower::Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+    })
+    .expect("lower");
+    lower::TEST_RADV.set(None);
+    HostShader {
+        stage: HwStage::Cs,
+        dxil: lowered.dxil,
+        user_data: lowered.user_data,
+        samplers: lowered.samplers,
+        static_samplers: Vec::new(),
+        root_cbvs: lowered.root_cbvs,
+        root_srvs: lowered.root_srvs,
+        root_uavs: lowered.root_uavs,
+        root_indexed_views: res.root_indexed_views,
+        half_views: lowered.half_views,
+    }
+}
+
+/// True when running under Wine on an AMD RDNA GPU (our patched vkd3d-proton + RADV stack).
+fn radv_card() -> bool {
+    rdna_card() && std::env::var_os("WINEDLLOVERRIDES").is_some()
+}
+
+/// `v_dot2_f32_f16` (VOP3P, with opsel/neg/clamp) and `v_dot2c_f32_f16` (VOP2).
+#[test]
+fn v_dot2_f32_f16_and_v_dot2c_f32_f16_match_hardware() {
+    // 1. v_dot2_f32_f16 v0, v1, v2, v3 (opsel=0, opsel_hi=3 -> lo*lo + hi*hi + acc)
+    let plain = build_valu_cs(&vop3p(
+        0x13,
+        0,
+        vgpr(1),
+        vgpr(2),
+        vgpr(3),
+        0,
+        0b11,
+        0,
+        0,
+        false,
+    ));
+    // (1.5, -2.0) . (4.0, 3.0) + 10.0 = 6.0 - 6.0 + 10.0 = 10.0
+    // (2.0, 0.5) . (3.0, -4.0) + 1.25 = 6.0 - 2.0 + 1.25 = 5.25
+    let pack = |lo: u16, hi: u16| u32::from(lo) | (u32::from(hi) << 16);
+    let h1_5 = 0x3E00;
+    let h_m2 = 0xC000;
+    let h4 = 0x4400;
+    let h3 = 0x4200;
+    let h2 = 0x4000;
+    let h0_5 = 0x3800;
+    let h_m4 = 0xC400;
+    let cases = [
+        [pack(h1_5, h_m2), pack(h4, h3), 10.0f32.to_bits(), 0],
+        [pack(h2, h0_5), pack(h3, h_m4), 1.25f32.to_bits(), 0],
+    ];
+    let want = [10.0f32.to_bits(), 5.25f32.to_bits()];
+    run_cases(&plain, &cases, |label, i, _, got| {
+        assert_eq!(got, want[i], "{label} v_dot2_f32_f16 case {i}");
+    });
+
+    // 2. v_dot2_f32_f16 with opsel swapping src0 halves, neg_hi on src1, neg on acc, clamp
+    let modded = build_valu_cs(&vop3p(
+        0x13,
+        0,
+        vgpr(1),
+        vgpr(2),
+        vgpr(3),
+        0b01, // lo lane reads src0.hi, src1.lo
+        0b10, // hi lane reads src0.lo, src1.hi
+        0b100, // negate src2 (acc)
+        0b010, // negate hi lane of src1
+        true,  // clamp [0, 1]
+    ));
+    // lo: src0.hi(-2.0) * src1.lo(0.5) = -1.0
+    // hi: src0.lo(1.5) * (-src1.hi(-2.0) = +2.0) = +3.0
+    // -acc(-1.5) = -1.5 -> sum = 0.5 -> clamped = 0.5
+    // case 1: acc = 0.0 -> sum = 2.0 -> clamped = 1.0
+    let mod_cases = [
+        [pack(h1_5, h_m2), pack(h0_5, h_m2), 1.5f32.to_bits(), 0],
+        [pack(h1_5, h_m2), pack(h0_5, h_m2), 0.0f32.to_bits(), 0],
+    ];
+    let mod_want = [0.5f32.to_bits(), 1.0f32.to_bits()];
+    run_cases(&modded, &mod_cases, |label, i, _, got| {
+        assert_eq!(got, mod_want[i], "{label} v_dot2_f32_f16 modded case {i}");
+    });
+
+    // 3. v_dot2c_f32_f16 v0, v1, v2 (VOP2 0x02): v0 = v3; v_dot2c_f32_f16 v0, v1, v2
+    let vop2_dot2c = (0x02u32 << 25) | (0u32 << 17) | (2u32 << 9) | vgpr(1) as u32;
+    let dot2c = build_valu_cs(&[vop1(0x001, 0, vgpr(3)), vop2_dot2c]);
+    run_cases(&dot2c, &cases, |label, i, _, got| {
+        assert_eq!(got, want[i], "{label} v_dot2c_f32_f16 case {i}");
+    });
+}
+
+/// Live RADV silicon test for `RADV.alu` bridges (`F2I_SAT`, `FMA_F16`, `D16_PACK`).
+#[test]
+fn radv_alu_and_d16_bridges_match_standard_dxil_on_radv() {
+    if !radv_card() {
+        eprintln!("no Wine/RADV RDNA card; skipped");
+        return;
+    }
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let host = Host::new(false).expect("RADV hardware device");
+    let run_one = |shader: &HostShader, c: [u32; 4]| -> u32 {
+        let (root, pso) = host.compute_pipeline(shader).expect("compute pipeline");
+        let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+        for u in &shader.user_data {
+            if u.root == RootType::Constants {
+                ud[u.index as usize] = c[u.dword as usize];
+            }
+        }
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(ud))],
+                    views: &[View::RawUav(1)],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .expect("dispatch");
+        out[0][0]
+    };
+
+    // 1. FMA_F16: v_fma_mixlo_f16 (0x21) + v_fma_mixhi_f16 (0x22), with and without clamp.
+    //    Includes exact single-rounding tie case: (1 + 2^-12)^2 + 0 = 1 + 2^-11 + 2^-24:
+    //    double-rounding gives 0x3c00, true hardware v_fma_mixlo_f16 gives 0x3c01!
+    let mixlo = [
+        vop1(0x001, 0, vgpr(4)), // seed v0 high half with v4
+        vop3p(0x21, 0, vgpr(1), vgpr(2), vgpr(3), 0, 0, 0, 0, false)[0],
+        vop3p(0x21, 0, vgpr(1), vgpr(2), vgpr(3), 0, 0, 0, 0, false)[1],
+    ];
+    let mixlo_std = build_valu_cs_radv(&mixlo, 0);
+    let mixlo_radv = build_valu_cs_radv(&mixlo, super::radv_bridge::FMA_F16);
+    let tie = 0x3F80_0800u32; // 1.0 + 2^-12
+    assert_eq!(run_one(&mixlo_std, [tie, tie, 0, 0xABCD_0000]), 0xABCD_3C00);
+    assert_eq!(
+        run_one(&mixlo_radv, [tie, tie, 0, 0xABCD_0000]),
+        0xABCD_3C01,
+        "RADV.alu fma_f32_to_f16_amd must perform single-rounding hardware v_fma_mixlo_f16"
+    );
+
+    let mixhi_clamp = [
+        vop1(0x001, 0, vgpr(4)), // seed v0 low half with v4
+        vop3p(0x22, 0, vgpr(1), vgpr(2), vgpr(3), 0, 0, 0, 0, true)[0],
+        vop3p(0x22, 0, vgpr(1), vgpr(2), vgpr(3), 0, 0, 0, 0, true)[1],
+    ];
+    let mixhi_std = build_valu_cs_radv(&mixhi_clamp, 0);
+    let mixhi_radv = build_valu_cs_radv(&mixhi_clamp, super::radv_bridge::FMA_F16);
+    for c in [
+        [0.5f32.to_bits(), 0.5f32.to_bits(), 0.25f32.to_bits(), 0x0000_1234], // 0.5 -> 0x3800
+        [2.0f32.to_bits(), 3.0f32.to_bits(), 1.0f32.to_bits(), 0x0000_1234],  // 7.0 -> clamped 1.0 (0x3C00)
+        [(-2.0f32).to_bits(), 1.0f32.to_bits(), 0.5f32.to_bits(), 0x0000_1234], // -1.5 -> clamped 0.0 (0x0000)
+    ] {
+        let a = run_one(&mixhi_std, c);
+        let b = run_one(&mixhi_radv, c);
+        assert_eq!(a, b, "v_fma_mixhi_f16 clamp mismatch for {c:#010x?}");
+    }
+
+    // 3. D16_PACK: image_load d16 (1-, 2-, 3-, 4-channel) + buffer_load_format_d16_xyzw.
+    let build_d16_cs = |radv_bits: u32| -> HostShader {
+        let mut words = vec![
+            0xBE81_0380, // s1 = 0
+            0xF40C_0400, 0xFA00_0000, // 2D texture SRV to s[16:23] from s[0:1]+0
+            0xF408_0600, 0xFA00_0020, // typed buffer SRV to s[24:27] from s[0:1]+32
+            0xF408_0300, 0xFA00_0030, // raw output UAV to s[12:15] from s[0:1]+48
+            0x7E00_0280, // v0 = 0 (x)
+            0x7E02_0280, // v1 = 0 (y)
+            0x7E1E_0280, // v15 = 0 (output offset / buffer index)
+        ];
+        // image_load v2, v[0:1], s[16:23] dmask:0x1 dim:SQ_RSRC_IMG_2D d16 (1 ch -> v2)
+        words.extend([0xF000_0108, 0x8004_0200]);
+        // image_load v3, v[0:1], s[16:23] dmask:0x3 dim:SQ_RSRC_IMG_2D d16 (2 ch -> v3)
+        words.extend([0xF000_0308, 0x8004_0300]);
+        // image_load v[4:5], v[0:1], s[16:23] dmask:0x7 dim:SQ_RSRC_IMG_2D d16 (3 ch -> v4, v5)
+        words.extend([0xF000_0708, 0x8004_0400]);
+        // image_load v[6:7], v[0:1], s[16:23] dmask:0xf dim:SQ_RSRC_IMG_2D d16 (4 ch -> v6, v7)
+        words.extend([0xF000_0F08, 0x8004_0600]);
+        // buffer_load_format_d16_xyzw v[8:9], v15, s[24:27], 0 idxen (MUBUF op 0x83 = 1<<24 | 0x03<<18, idxen bit 13)
+        words.extend([0xE000_2000 | (0x83 << 18), 0x8006_080F]);
+        // Store v2..v9 to output dwords 0..7
+        for (i, vreg) in (2..=9u32).enumerate() {
+            words.extend([0xE070_1000 | (i as u32 * 4), 0x8003_000F | (vreg << 8)]);
+        }
+        words.push(S_ENDPGM);
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 16,
+            layout: vec![RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: vec![
+                UsedResource {
+                    kind: ResourceType::Srv,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 8,
+                    user_data: 0,
+                    slot: 0,
+                },
+                UsedResource {
+                    kind: ResourceType::Srv,
+                    root: RootType::Table,
+                    table_offset_dwords: 8,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 0,
+                    slot: 0,
+                },
+                UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 12,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 0,
+                    slot: 0,
+                },
+            ],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 1 << 1,
+                threads: [1, 1, 1],
+            }),
+            code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
+        };
+        let p = ir::build(&native.code, false, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        lower::TEST_RADV.set(Some(radv_bits));
+        let lowered = lower::lower(&lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .unwrap();
+        lower::TEST_RADV.set(None);
+        HostShader {
+            stage: HwStage::Cs,
+            dxil: lowered.dxil,
+            user_data: lowered.user_data,
+            samplers: lowered.samplers,
+            static_samplers: Vec::new(),
+            root_cbvs: lowered.root_cbvs,
+            root_srvs: lowered.root_srvs,
+            root_uavs: lowered.root_uavs,
+            root_indexed_views: res.root_indexed_views,
+            half_views: lowered.half_views,
+        }
+    };
+    let d16_std = build_d16_cs(0);
+    let d16_radv = build_d16_cs(super::radv_bridge::D16_PACK);
+    assert_ne!(d16_std.dxil, d16_radv.dxil, "D16_PACK RADV path must differ");
+    let texel = [[1.5f32, -2.25, 0.125, 42.5]];
+    let buf_data = [
+        (-0.5f32).to_bits(),
+        3.75f32.to_bits(),
+        100.0f32.to_bits(),
+        0.0f32.to_bits(),
+    ];
+    let run_d16 = |shader: &HostShader| -> Vec<u32> {
+        let (root, pso) = host.compute_pipeline(shader).expect("d16 pipeline");
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(vec![0; shader.user_data_dwords() as usize]))],
+                    views: &[
+                        View::Texture(1, 1, &texel),
+                        View::Buffer {
+                            data: &buf_data,
+                            stride: super::host::Stride::Typed,
+                        },
+                        View::RawUav(8),
+                    ],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .expect("d16 dispatch");
+        out[0].clone()
+    };
+    let got_std = run_d16(&d16_std);
+    let got_radv = run_d16(&d16_radv);
+    assert_eq!(got_std, got_radv, "D16_PACK mismatch: std={got_std:#010x?}, radv={got_radv:#010x?}");
+}
+
+/// Live RADV silicon test for `RADV.tex_gather` (`image_gather4_l` and `image_gather4_l_o`)
+/// on an NPOT mipmapped 2D texture (`80x45`, 4 mips) matching a Hi-Z depth pyramid.
+#[test]
+fn radv_tex_gather_bridge_matches_standard_dxil_on_radv() {
+    use windows::Win32::Graphics::Direct3D12::*;
+    if !radv_card() {
+        eprintln!("no Wine/RADV RDNA card; skipped");
+        return;
+    }
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let host = Host::new(false).expect("RADV hardware device");
+    const W: u32 = 80;
+    const H: u32 = 45;
+    const MIPS: u16 = 4;
+
+    // Encode unique value `mip * 10000 + y * 100 + x` in every texel across all 4 mips.
+    let mut texels = Vec::new();
+    for mip in 0..u32::from(MIPS) {
+        let (mw, mh) = ((W >> mip).max(1), (H >> mip).max(1));
+        for y in 0..mh {
+            for x in 0..mw {
+                let v = (mip * 10000 + y * 100 + x) as f32;
+                texels.push([v, v + 0.25, v + 0.5, v + 0.75]);
+            }
+        }
+    }
+
+    // (opcode, offset_word, u, v, lod)
+    let off = |ox: i32, oy: i32| ((ox & 0x3F) as u32) | (((oy & 0x3F) as u32) << 8);
+    let cases: &[(u32, Option<u32>, f32, f32, f32)] = &[
+        (0x44, None, 10.0 / 80.0, 5.0 / 45.0, 0.0),          // image_gather4_l mip 0
+        (0x44, None, 10.0 / 40.0, 5.0 / 22.0, 1.0),          // image_gather4_l mip 1 (40x22)
+        (0x44, None, 5.0 / 20.0, 3.0 / 11.0, 2.0),           // image_gather4_l mip 2 (20x11)
+        (0x44, None, 4.0 / 10.0, 2.0 / 5.0, 3.0),            // image_gather4_l mip 3 (10x5)
+        (0x54, Some(off(2, 0)), 5.0 / 20.0, 3.0 / 11.0, 2.0), // image_gather4_l_o (+2,0) mip 2
+        (0x54, Some(off(0, 2)), 5.0 / 20.0, 3.0 / 11.0, 2.0), // image_gather4_l_o (0,+2) mip 2
+        (0x54, Some(off(2, 2)), 5.0 / 20.0, 3.0 / 11.0, 2.0), // image_gather4_l_o (+2,+2) mip 2
+        (0x54, Some(off(-1, -1)), 5.0 / 20.0, 3.0 / 11.0, 2.0), // image_gather4_l_o (-1,-1) mip 2
+    ];
+
+    let build = |radv_bits: u32| -> HostShader {
+        let mut words = vec![
+            0xBE81_0380,
+            0xBE83_0380,
+            0xF40C_0400, 0xFA00_0000, // 2D texture SRV -> s[16:23]
+            0xF408_0300, 0xFA00_0020, // raw output UAV -> s[12:15]
+            0xF408_0601, 0xFA00_0000, // sampler -> s[24:27]
+            0x7E1E_0280,              // v15 = 0
+        ];
+        for (i, &(op, oword, u, v, lod)) in cases.iter().enumerate() {
+            let mut addr = Vec::new();
+            if let Some(ow) = oword {
+                addr.push(ow);
+            }
+            addr.extend([u.to_bits(), v.to_bits(), lod.to_bits()]);
+            for (reg, bits) in addr.iter().enumerate() {
+                words.extend([0x7E00_02FF | ((reg as u32) << 17), *bits]);
+            }
+            // MIMG, 2D (dim=1 -> 1<<3), dmask:R (0x1<<8), v0.. addr, s16 SRV, s24 sampler, dst v[8:11]
+            words.extend([0xF000_0108 | (op << 18), 0x00C4_0800]);
+            for ch in 0..4u32 {
+                let byte_off = (i as u32 * 4 + ch) * 4;
+                words.extend([0xE070_1000 | byte_off, 0x8003_000F | ((8 + ch) << 8)]);
+            }
+        }
+        words.push(S_ENDPGM);
+        let table = |slot, user_data| RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data,
+            slot,
+        };
+        let range = |kind, at, dwords, slot, user_data| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords: at,
+            lower_bound: 0,
+            stride: 0,
+            dwords,
+            user_data,
+            slot,
+        };
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 16,
+            layout: vec![table(0, 0), table(1, 2)],
+            used: vec![
+                range(ResourceType::Srv, 0, 8, 0, 0),
+                range(ResourceType::Uav, 8, 4, 0, 0),
+                range(ResourceType::Sampler, 0, 4, 1, 2),
+            ],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 3 << 1,
+                threads: [1, 1, 1],
+            }),
+            code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
+        };
+        let p = ir::build(&native.code, false, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        lower::TEST_RADV.set(Some(radv_bits));
+        let lowered = lower::lower(&lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .unwrap();
+        lower::TEST_RADV.set(None);
+        HostShader {
+            stage: HwStage::Cs,
+            dxil: lowered.dxil,
+            user_data: lowered.user_data,
+            samplers: lowered.samplers,
+            static_samplers: Vec::new(),
+            root_cbvs: lowered.root_cbvs,
+            root_srvs: lowered.root_srvs,
+            root_uavs: lowered.root_uavs,
+            root_indexed_views: res.root_indexed_views,
+            half_views: lowered.half_views,
+        }
+    };
+
+    let sampler = D3D12_SAMPLER_DESC {
+        Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        MaxLOD: f32::MAX,
+        MaxAnisotropy: 1,
+        ..Default::default()
+    };
+    let std_s = build(0);
+    let radv_s = build(super::radv_bridge::TEX_GATHER);
+    assert_ne!(std_s.dxil, radv_s.dxil, "TEX_GATHER RADV path must differ");
+    let run = |shader: &HostShader| -> Vec<f32> {
+        let (root, pso) = host.compute_pipeline(shader).expect("gather pipeline");
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(vec![0; shader.user_data_dwords() as usize]))],
+                    views: &[
+                        View::TextureMips(W, H, MIPS, &texels),
+                        View::RawUav((cases.len() * 4) as u32),
+                    ],
+                    samplers: &[sampler],
+                    groups: [1, 1, 1],
+                },
+            )
+            .expect("gather dispatch");
+        out[0].iter().copied().map(f32::from_bits).collect()
+    };
+    let got_std = run(&std_s);
+    let got_radv = run(&radv_s);
+    for (i, (a, b)) in got_std.chunks_exact(4).zip(got_radv.chunks_exact(4)).enumerate() {
+        assert_eq!(a, b, "image_gather4_l/_o case {i} mismatch: std={a:?}, radv={b:?}");
+    }
 }

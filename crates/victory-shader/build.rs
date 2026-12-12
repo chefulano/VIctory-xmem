@@ -151,11 +151,22 @@ fn code(text: &[u8]) -> Vec<u8> {
 }
 
 fn main() {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    // Read CARGO_MANIFEST_DIR at runtime (not compile-time `env!`) so a cached
+    // build-script binary built in another worktree still hashes the active
+    // checkout's `src` directory instead of silently hashing zero files.
+    let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+    let src = manifest_dir.join("src");
     println!("cargo:rerun-if-changed=src");
     println!("cargo:rerun-if-changed=Cargo.toml");
     let mut list = Vec::new();
     files(&src, &mut list);
+    assert!(
+        !list.is_empty(),
+        "victory-shader/build.rs found no .rs files under {}",
+        src.display()
+    );
     list.sort();
     let mut state = [0xcbf2_9ce4_8422_2325u64, 0x8422_2325_cbf2_9ce4u64];
     for p in &list {

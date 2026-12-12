@@ -20,12 +20,19 @@ use std::time::{Duration, Instant};
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
+use victory_core::pad::{PadControl, fallback_key};
 
 mod hid;
 mod hotplug;
+pub(super) mod prompts;
+mod taps;
+mod timing;
 
 #[cfg(windows)]
-pub(super) mod mouse;
+pub(crate) mod mouse;
+
+#[cfg(windows)]
+pub use mouse::presenter_window_message;
 
 /// The documented errors.
 pub(crate) const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
@@ -70,20 +77,20 @@ const POLL: Duration = Duration::from_millis(8);
 /// The keyboard's stand-in gamepad (virtual key, button); README lists it.
 /// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C.
 const FALLBACK_BUTTONS: [(u8, u32); 14] = [
-    (0x1B, MENU), // Esc
-    (0x09, VIEW), // Tab
-    (0x0D, A),    // Enter
-    (0x08, B),    // Backspace
-    (b'X', X),
-    (b'Y', Y),
-    (0x26, UP), // arrows
-    (0x28, DOWN),
-    (0x25, LEFT),
-    (0x27, RIGHT),
-    (b'Q', LEFT_SHOULDER),
-    (b'E', RIGHT_SHOULDER),
-    (b'F', LEFT_STICK),
-    (b'H', RIGHT_STICK),
+    (fallback_key(PadControl::Menu), MENU),
+    (fallback_key(PadControl::View), VIEW),
+    (fallback_key(PadControl::A), A),
+    (fallback_key(PadControl::B), B),
+    (fallback_key(PadControl::X), X),
+    (fallback_key(PadControl::Y), Y),
+    (fallback_key(PadControl::Up), UP),
+    (fallback_key(PadControl::Down), DOWN),
+    (fallback_key(PadControl::Left), LEFT),
+    (fallback_key(PadControl::Right), RIGHT),
+    (fallback_key(PadControl::LeftShoulder), LEFT_SHOULDER),
+    (fallback_key(PadControl::RightShoulder), RIGHT_SHOULDER),
+    (fallback_key(PadControl::LeftStick), LEFT_STICK),
+    (fallback_key(PadControl::RightStick), RIGHT_STICK),
 ];
 
 /// Opt-in PC-style keyboard bindings for the stand-in gamepad
@@ -170,6 +177,79 @@ fn mouse_invert_y() -> bool {
     static INVERT: LazyLock<bool> =
         LazyLock::new(|| std::env::var("VICTORY_MOUSE_INVERT_Y").is_ok_and(|v| parse_env_flag(&v)));
     *INVERT
+}
+
+/// `VICTORY_LMB_MELEE=1` (off by default): on foot and unarmed, LMB also
+/// presses `X` (melee punch), matching `larp-xmem`.
+#[cfg(windows)]
+fn lmb_melee_enabled() -> bool {
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| std::env::var("VICTORY_LMB_MELEE").is_ok_and(|v| parse_env_flag(&v)));
+    *ON
+}
+
+/// `VICTORY_DEBUG_PAD=1`: log stand-in pad state changes (PR #500).
+#[cfg(windows)]
+pub(super) fn debug_pad() -> bool {
+    static PAD: LazyLock<bool> =
+        LazyLock::new(|| std::env::var("VICTORY_DEBUG_PAD").is_ok_and(|v| parse_env_flag(&v)));
+    *PAD
+}
+
+#[cfg(windows)]
+const PAD_ZERO: PadState = PadState {
+    buttons: 0,
+    left_trigger: 0.0,
+    right_trigger: 0.0,
+    left_x: 0.0,
+    left_y: 0.0,
+    right_x: 0.0,
+    right_y: 0.0,
+};
+
+#[cfg(windows)]
+fn debug_native_pad(buttons: u8, axes: [f32; 6], pad: PadState) {
+    static LAST: Mutex<PadState> = Mutex::new(PAD_ZERO);
+    let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
+    if *last != pad {
+        tracing::info!(
+            buttons = format_args!("{buttons:#04x}"),
+            relay_lt = axes[4],
+            relay_rt = axes[5],
+            lt = pad.left_trigger,
+            rt = pad.right_trigger,
+            rx = pad.right_x,
+            ry = pad.right_y,
+            pad_buttons = format_args!("{:#x}", pad.buttons),
+            "native pad"
+        );
+        *last = pad;
+    }
+}
+
+#[cfg(windows)]
+fn apply_map_pad(pad: &mut PadState, mp: crate::mapmouse::MapPad) {
+    if mp.a {
+        pad.buttons |= A;
+    }
+    if mp.b {
+        pad.buttons |= B;
+    }
+    if mp.x {
+        pad.buttons |= X;
+    }
+    if mp.left_shoulder {
+        pad.buttons |= LEFT_SHOULDER;
+    }
+    if mp.right_shoulder {
+        pad.buttons |= RIGHT_SHOULDER;
+    }
+    if mp.left_trigger {
+        pad.left_trigger = 1.0;
+    }
+    if mp.right_trigger {
+        pad.right_trigger = 1.0;
+    }
 }
 
 /// Exponentially smoothed mouse-delta to right-stick velocity converter.
@@ -474,12 +554,24 @@ fn fallback_for(keys: &[KeyState], pc_style: bool) -> PadState {
             .iter()
             .filter(|(vk, _)| on(*vk) != 0.0)
             .fold(0, |all, (_, bit)| all | bit),
-        left_trigger: if pc_style { 0.0 } else { on(b'Z') },
-        right_trigger: if pc_style { 0.0 } else { on(b'C') },
-        left_x: on(b'D') - on(b'A'),
-        left_y: on(b'W') - on(b'S'),
-        right_x: on(b'L') - on(b'J'),
-        right_y: on(b'I') - on(b'K'),
+        left_trigger: if pc_style {
+            0.0
+        } else {
+            on(fallback_key(PadControl::LeftTrigger))
+        },
+        right_trigger: if pc_style {
+            0.0
+        } else {
+            on(fallback_key(PadControl::RightTrigger))
+        },
+        left_x: on(fallback_key(PadControl::LeftStickRight))
+            - on(fallback_key(PadControl::LeftStickLeft)),
+        left_y: on(fallback_key(PadControl::LeftStickUp))
+            - on(fallback_key(PadControl::LeftStickDown)),
+        right_x: on(fallback_key(PadControl::RightStickRight))
+            - on(fallback_key(PadControl::RightStickLeft)),
+        right_y: on(fallback_key(PadControl::RightStickUp))
+            - on(fallback_key(PadControl::RightStickDown)),
     }
 }
 
@@ -790,6 +882,14 @@ struct State {
     /// Latched map zoom direction (1=RT in / 2=LT out) and expiry timestamp (us).
     #[cfg(windows)]
     zoom_hold: (u8, u64),
+    /// Short digital tap latch (100 ms / cleared on read) so brief clicks/taps
+    /// on the stand-in pad are never dropped between 8 ms polls and 30 FPS frames.
+    taps: taps::Taps,
+    /// Latest `FALLBACK` pad without the mouse camera/map stick baked in, so
+    /// per-frame `mouse::sample_for_frame()` can decay, stop, or reverse cleanly
+    /// while still preserving physical gamepad sticks and held keyboard axes (#878).
+    #[cfg(windows)]
+    fallback_base: Option<PadState>,
 }
 
 pub(crate) struct Hub {
@@ -831,6 +931,12 @@ fn now() -> u64 {
     START.elapsed().as_micros() as u64
 }
 
+fn report_timing(at: u64, update: impl FnOnce(&mut timing::Probe)) {
+    if let Some(window) = timing::record(at, update) {
+        tracing::info!(?window, "gameinput timing (1s; times in us)");
+    }
+}
+
 impl Hub {
     fn new(source: Box<dyn Source>, one_pad: bool) -> &'static Hub {
         let rumbler = source.rumbler().map(Mutex::new);
@@ -860,6 +966,9 @@ impl Hub {
                 wheel_hold: (0, 0),
                 #[cfg(windows)]
                 zoom_hold: (0, 0),
+                taps: taps::Taps::default(),
+                #[cfg(windows)]
+                fallback_base: None,
             }),
             returned: Condvar::new(),
         }));
@@ -923,6 +1032,7 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
+        let started = timing::enabled().then(now);
         let (pads, keys, mouse) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
@@ -931,13 +1041,23 @@ impl Hub {
             let mouse = source.mouse_pad(stand_in_active);
             (pads, keys, mouse)
         };
+        let sampled = started.map(|_| now());
         for (slot, pad) in pads.iter().enumerate() {
             self.connected_pads[slot].store(pad.is_some(), Ordering::Relaxed);
         }
         let events = self
             .state()
             .poll(&self.devices, self.one_pad, pads, keys, mouse);
+        let published = started.zip(sampled).map(|(start, sampled)| {
+            let at = now();
+            report_timing(at, |p| p.publish(start, sampled, at));
+            at
+        });
         self.deliver(events);
+        if let Some(published) = published {
+            let at = now();
+            report_timing(at, |p| p.callback(at.saturating_sub(published)));
+        }
     }
 
     /// Runs callbacks, never under our lock: they call back into us. One
@@ -989,117 +1109,275 @@ impl State {
         #[allow(unused_mut)]
         let mut keys = keys;
         #[cfg(windows)]
-        let stand_in = if mouse::native_input() {
+        let (base_stand_in, stand_in) = if mouse::native_input() {
             const WHEEL_HOLD_US: u64 = 55_000;
+            let f1_open = victory_core::menu::is_open();
+            let radial_hud = crate::mousehook::refresh_radial_wheel_cache();
+            victory_loader::keyboard_events::set_radial_hud(radial_hud);
+            let on_map_hook = crate::mapmouse::is_map_active();
+            let map_mouse_full = crate::mapmouse::active_full();
+            mouse::sync_overlay_capture(on_map_hook, f1_open);
             let nm = mouse::read_native();
             let in_menu = victory_loader::keyboard_events::IN_MENU.load(Ordering::Relaxed);
             let in_map = victory_loader::keyboard_events::IN_MAP.load(Ordering::Relaxed);
-            let in_wheel = victory_loader::keyboard_events::IN_WHEEL.load(Ordering::Relaxed);
+            let in_wheel =
+                victory_loader::keyboard_events::IN_WHEEL.load(Ordering::Relaxed) || radial_hud;
+            let seat = crate::vehicle::seat();
+            victory_loader::keyboard_events::set_seat(if crate::vehicle::active() {
+                seat as u8
+            } else {
+                u8::MAX
+            });
+            let driving = matches!(
+                seat,
+                crate::vehicle::Seat::Driver | crate::vehicle::Seat::AircraftPilot
+            ) || (!crate::vehicle::active()
+                && victory_loader::keyboard_events::IN_VEHICLE.load(Ordering::Relaxed));
+            let right_stick_drag = !f1_open
+                && !in_menu
+                && !in_map
+                && !on_map_hook
+                && !in_wheel
+                && keys.iter().any(|k| k.virtual_key == 0xA4);
+            mouse::set_right_stick_mouse_active(right_stick_drag);
+            mouse::set_armed_aiming(
+                !f1_open
+                    && !in_menu
+                    && !in_map
+                    && !on_map_hook
+                    && !in_wheel
+                    && seat == crate::vehicle::Seat::None
+                    && (nm.buttons & 2) != 0
+                    && crate::vehicle::is_unarmed() != Some(true),
+            );
 
-            // Mouse buttons 1..5 -> F13..F17 on the title's keyboard device.
-            for (bit, (vk, scan)) in [
-                (0x7cu8, 0x64u32),
-                (0x7d, 0x65),
-                (0x7e, 0x66),
-                (0x7f, 0x67),
-                (0x80, 0x68),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                if nm.buttons & (1u8 << bit) != 0 && !keys.iter().any(|k| k.virtual_key == vk) {
-                    keys.push(KeyState {
-                        scan_code: scan,
-                        virtual_key: vk,
-                        ..Default::default()
-                    });
-                }
-            }
+            if f1_open {
+                self.wheel_hold = (0, 0);
+                self.zoom_hold = (0, 0);
+                self.menu_stepper.clear();
+                self.wheel_stick.clear();
+                victory_loader::keyboard_events::clear_pad_buttons();
+                let _ = self.taps.poll(PadState::default(), false, now);
+                (PadState::default(), PadState::default())
+            } else {
+                let wheel_triggers = in_wheel && !in_menu && !in_map && !on_map_hook && !driving;
+                // When native mapmouse owns the world map, keep mouse clicks and
+                // scroll on mapmouse (click = A, drag = pan, wheel = zoom, RMB = B)
+                // instead of double-injecting F13..F19 into keyboard_events.
+                if !map_mouse_full {
+                    // Mouse buttons 1..5 -> F13..F17 on the title's keyboard device.
+                    // Inside the radial wheel on foot, LMB/RMB already mirror directly onto
+                    // pad RT/LT below (cycling weapons inside a slot), so skip F13/F14 here
+                    // to avoid forwarding raw keyboard events that flip LAST_ACTIVE_SOURCE.
+                    for (bit, (vk, scan)) in [
+                        (0x7cu8, 0x64u32),
+                        (0x7d, 0x65),
+                        (0x7e, 0x66),
+                        (0x7f, 0x67),
+                        (0x80, 0x68),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        if wheel_triggers && bit < 2 {
+                            continue;
+                        }
+                        if nm.buttons & (1u8 << bit) != 0
+                            && !keys.iter().any(|k| k.virtual_key == vk)
+                        {
+                            keys.push(KeyState {
+                                scan_code: scan,
+                                virtual_key: vk,
+                                ..Default::default()
+                            });
+                        }
+                    }
 
-            // Mouse wheel -> native WheelUp/WheelDown (0x81/0x82) outside map,
-            // or RT/LT map zoom inside map, latched briefly so 20-30 FPS polls never miss notches.
-            if !in_map {
-                if nm.wheel > 0 {
-                    self.wheel_hold = (0x81, now + WHEEL_HOLD_US);
-                } else if nm.wheel < 0 {
-                    self.wheel_hold = (0x82, now + WHEEL_HOLD_US);
-                }
-                if self.wheel_hold.0 != 0 && now <= self.wheel_hold.1 {
-                    let vk = self.wheel_hold.0;
-                    let scan = if vk == 0x81 { 0x69 } else { 0x6a };
-                    if !keys.iter().any(|k| k.virtual_key == vk) {
-                        keys.push(KeyState {
-                            scan_code: scan,
-                            virtual_key: vk,
-                            ..Default::default()
-                        });
+                    // Mouse wheel -> native WheelUp/WheelDown (0x81/0x82) outside map and
+                    // radial wheel, or RT/LT map zoom / wheel slot cycling, latched briefly
+                    // so 20-30 FPS polls never miss notches.
+                    if !in_map && !on_map_hook && !wheel_triggers {
+                        if nm.wheel > 0 {
+                            self.wheel_hold = (0x81, now + WHEEL_HOLD_US);
+                        } else if nm.wheel < 0 {
+                            self.wheel_hold = (0x82, now + WHEEL_HOLD_US);
+                        }
+                        if self.wheel_hold.0 != 0 && now <= self.wheel_hold.1 {
+                            let vk = self.wheel_hold.0;
+                            let scan = if vk == 0x81 { 0x69 } else { 0x6a };
+                            if !keys.iter().any(|k| k.virtual_key == vk) {
+                                keys.push(KeyState {
+                                    scan_code: scan,
+                                    virtual_key: vk,
+                                    ..Default::default()
+                                });
+                            }
+                        } else {
+                            self.wheel_hold = (0, 0);
+                        }
+                    } else {
+                        self.wheel_hold = (0, 0);
                     }
                 } else {
                     self.wheel_hold = (0, 0);
                 }
-            } else {
-                self.wheel_hold = (0, 0);
-            }
 
-            let mut zoom = (0.0f32, 0.0f32);
-            if in_menu && in_map {
-                if nm.wheel > 0 {
-                    self.zoom_hold = (1, now + WHEEL_HOLD_US);
-                } else if nm.wheel < 0 {
-                    self.zoom_hold = (2, now + WHEEL_HOLD_US);
-                }
-                if self.zoom_hold.0 == 1 && now <= self.zoom_hold.1 {
-                    zoom.1 = 1.0; // RT = zoom in
-                } else if self.zoom_hold.0 == 2 && now <= self.zoom_hold.1 {
-                    zoom.0 = 1.0; // LT = zoom out
+                let mut zoom = (0.0f32, 0.0f32);
+                if (in_menu && in_map && !on_map_hook) || wheel_triggers {
+                    if nm.wheel > 0 {
+                        self.zoom_hold = (1, now + WHEEL_HOLD_US);
+                    } else if nm.wheel < 0 {
+                        self.zoom_hold = (2, now + WHEEL_HOLD_US);
+                    }
+                    if self.zoom_hold.0 == 1 && now <= self.zoom_hold.1 {
+                        zoom.1 = 1.0; // RT = map zoom in / next weapon in wheel slot
+                    } else if self.zoom_hold.0 == 2 && now <= self.zoom_hold.1 {
+                        zoom.0 = 1.0; // LT = map zoom out / prev weapon in wheel slot
+                    } else {
+                        self.zoom_hold = (0, 0);
+                    }
                 } else {
                     self.zoom_hold = (0, 0);
                 }
-            } else {
-                self.zoom_hold = (0, 0);
-            }
 
-            let mut pad = PadState::default();
-            // The wheel first: opened where walking is off, the menu flag
-            // goes down at the next look (`keyboard_events::context`, every
-            // 50 ms), and meanwhile the mouse would step as in a menu.
-            if in_wheel {
-                self.menu_stepper.clear();
-                let (wx, wy) = self.wheel_stick.step(nm.raw, mouse::sensitivity());
-                pad.right_x = wx;
-                pad.right_y = wy;
-            } else if in_menu {
-                self.wheel_stick.clear();
-                if in_map {
+                let mut pad = PadState::default();
+                if on_map_hook {
+                    self.wheel_stick.clear();
                     self.menu_stepper.clear();
-                    pad.left_x = nm.stick[0];
-                    pad.left_y = nm.stick[1];
+                    apply_map_pad(&mut pad, crate::mapmouse::pad());
+                } else if in_menu && in_map {
+                    self.wheel_stick.clear();
+                    self.menu_stepper.clear();
                     pad.left_trigger = zoom.0;
                     pad.right_trigger = zoom.1;
-                } else {
+                } else if in_wheel || right_stick_drag {
+                    // Radial wheel selection (PR #123) or Left-Alt 360-degree
+                    // right-stick puzzle drag (larp-xmem).
+                    self.menu_stepper.clear();
+                    let (wx, wy) = self.wheel_stick.step(nm.raw, mouse::sensitivity());
+                    pad.right_x = wx;
+                    pad.right_y = wy;
+                    if wheel_triggers {
+                        pad.left_trigger = zoom.0;
+                        pad.right_trigger = zoom.1;
+                    }
+                    if victory_loader::keyboard_events::arrows_are_dpad() {
+                        pad.buttons |= arrows_dpad(&keys);
+                    }
+                } else if in_menu {
+                    self.wheel_stick.clear();
                     pad.buttons |= self.menu_stepper.step(now, nm.raw);
+                } else {
+                    self.menu_stepper.clear();
+                    self.wheel_stick.clear();
+                    if victory_loader::keyboard_events::arrows_are_dpad() {
+                        pad.buttons |= arrows_dpad(&keys);
+                    }
                 }
-            } else {
-                self.menu_stepper.clear();
-                self.wheel_stick.clear();
-                pad.right_x = nm.stick[0];
-                pad.right_y = nm.stick[1];
-                if victory_loader::keyboard_events::arrows_are_dpad() {
-                    pad.buttons |= arrows_dpad(&keys);
+
+                // PR #500: mirror LMB/RMB onto analog pad triggers outside menus,
+                // map, and car driving (so pull prompts, scripted LT/RT, wheel slot
+                // cycling, and on-foot aim/fire see triggers directly without flooring
+                // gas/brake while shooting from a car).
+                if !in_menu && !in_map && !on_map_hook && !driving {
+                    if nm.buttons & 1 != 0 {
+                        pad.right_trigger = 1.0;
+                        if lmb_melee_enabled()
+                            && !in_wheel
+                            && seat == crate::vehicle::Seat::None
+                            && crate::vehicle::is_unarmed() == Some(true)
+                        {
+                            pad.buttons |= X;
+                        }
+                    }
+                    if nm.buttons & 2 != 0 {
+                        pad.left_trigger = 1.0;
+                    }
                 }
+
+                // Native pad-routed radial wheel buttons (Tab/Mouse4 -> LB,
+                // Q/R/F/Space/Backspace inside wheel -> RB/X/Y/A/B).
+                let pressed_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
+                pad.buttons |= victory_loader::keyboard_events::sync_pad_buttons(&pressed_vks);
+
+                let axes = victory_loader::keyboard_events::held_axes();
+                let base = self.taps.poll(
+                    with_held_axes(pad, axes),
+                    mouse::mouse_captured() || on_map_hook,
+                    now,
+                );
+                let with_mouse =
+                    mouse::apply_stick(base, nm.stick, true, in_menu, in_map, in_wheel);
+                if debug_pad() {
+                    debug_native_pad(nm.buttons, axes, with_mouse);
+                }
+                (base, with_mouse)
             }
-            with_held_axes(pad, victory_loader::keyboard_events::held_axes())
         } else if mouse::enabled() {
-            self.steer.smooth(mouse::read(&keys), now, key_steer_ms())
+            let f1_open = victory_core::menu::is_open();
+            let _ = crate::mousehook::refresh_radial_wheel_cache();
+            let on_map_hook = crate::mapmouse::is_map_active();
+            let map_mouse_full = crate::mapmouse::active_full();
+            mouse::sync_overlay_capture(on_map_hook, f1_open);
+            let seat = crate::vehicle::seat();
+            let right_stick_drag =
+                !f1_open && !on_map_hook && keys.iter().any(|k| k.virtual_key == 0xA4);
+            mouse::set_right_stick_mouse_active(right_stick_drag);
+            let (mut base_raw, stick, raw) = mouse::read_parts(&keys);
+            if right_stick_drag {
+                let (wx, wy) = self.wheel_stick.step(raw, mouse::sensitivity());
+                base_raw.right_x = wx;
+                base_raw.right_y = wy;
+            } else {
+                self.wheel_stick.clear();
+            }
+            mouse::set_armed_aiming(
+                !f1_open
+                    && !on_map_hook
+                    && seat == crate::vehicle::Seat::None
+                    && base_raw.left_trigger > 0.5
+                    && crate::vehicle::is_unarmed() != Some(true),
+            );
+            if map_mouse_full {
+                base_raw.left_trigger = 0.0;
+                base_raw.right_trigger = 0.0;
+            }
+            if on_map_hook {
+                apply_map_pad(&mut base_raw, crate::mapmouse::pad());
+            } else if lmb_melee_enabled()
+                && seat == crate::vehicle::Seat::None
+                && base_raw.right_trigger > 0.5
+                && crate::vehicle::is_unarmed() == Some(true)
+            {
+                base_raw.buttons |= X;
+            }
+            let base = self.taps.poll(
+                self.steer.smooth(base_raw, now, key_steer_ms()),
+                !f1_open && (mouse::mouse_captured() || on_map_hook),
+                now,
+            );
+            let with_mouse = mouse::apply_stick(base, stick, false, false, false, false);
+            (base, with_mouse)
         } else {
-            self.steer
-                .smooth(merged(fallback(&keys), mouse), now, key_steer_ms())
+            let pad = self
+                .steer
+                .smooth(merged(fallback(&keys), mouse), now, key_steer_ms());
+            (pad, pad)
         };
         #[cfg(not(windows))]
         let stand_in = self
             .steer
             .smooth(merged(fallback(&keys), mouse), now, key_steer_ms());
         if one_pad {
+            #[cfg(windows)]
+            {
+                self.fallback_base = Some(
+                    pads.iter()
+                        .flatten()
+                        .copied()
+                        .fold(base_stand_in, merged),
+                );
+            }
             let pad = pads.into_iter().flatten().fold(stand_in, merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
             self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
@@ -1108,6 +1386,10 @@ impl State {
         let any_pad = pads.iter().any(Option::is_some);
         for (slot, pad) in pads.into_iter().enumerate() {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
+        }
+        #[cfg(windows)]
+        {
+            self.fallback_base = (!any_pad).then_some(base_stand_in);
         }
         let fallback = (!any_pad).then_some(Value::Pad(stand_in));
         self.update(devices, FALLBACK, fallback, now, &mut events);
@@ -1159,6 +1441,11 @@ impl State {
             );
         }
     }
+}
+
+#[cfg(windows)]
+pub(super) fn any_xinput_pad() -> bool {
+    host::any_xinput_connected()
 }
 
 #[cfg(windows)]
@@ -1244,19 +1531,22 @@ extern "system" fn current_reading(
     out: Out,
 ) -> HRESULT {
     let hub = hub(this);
+    let started = timing::enabled().then(now);
     let mut state = hub.state();
+    let acquired = started.map(|_| now());
     #[cfg(windows)]
     if kind & GAMEPAD_KIND != 0 && mouse::enabled() && state.slots[FALLBACK].connected {
-        let base = state.slots[FALLBACK]
+        let current = state.slots[FALLBACK]
             .history
             .back()
             .and_then(|r| match r.value {
                 Value::Pad(p) => Some(p),
                 Value::Keys(_) => None,
             });
-        if let Some(base) = base {
+        if let Some(current) = current {
+            let base = state.fallback_base.unwrap_or(current);
             let pad = mouse::sample_for_frame(base);
-            if pad != base {
+            if pad != current {
                 let mut ignored = Vec::new();
                 state.update(
                     &hub.devices,
@@ -1292,7 +1582,17 @@ extern "system" fn current_reading(
         sequence = found.map(|r| r.sequence),
         "current reading"
     );
-    hand(out, found)
+    let result = hand(out, found);
+    if let Some(reading) = found
+        && let Value::Pad(pad) = reading.value
+    {
+        state.taps.read(pad);
+    }
+    drop(state);
+    if let Some((started, acquired)) = started.zip(acquired) {
+        report_timing(now(), |p| p.current(started, acquired));
+    }
+    result
 }
 
 /// The reading after (`forward`) or before `reference` on its device.
@@ -1321,10 +1621,17 @@ fn relative(
     }
     let state = hub.state();
     let history = &state.slots[index].history;
+    let backlog = (forward && timing::enabled()).then(|| {
+        history.back().map_or(0, |r| r.sequence.saturating_sub(reference.sequence))
+    });
     if history
         .front()
         .is_none_or(|oldest| reference.sequence < oldest.sequence)
     {
+        drop(state);
+        if let Some(backlog) = backlog {
+            report_timing(now(), |p| p.next(backlog));
+        }
         return fail(out, REFERENCE_TOO_OLD);
     }
     let wanted = |r: &&Ref| r.kind() & kind != 0;
@@ -1340,7 +1647,12 @@ fn relative(
             .filter(|r| r.sequence < reference.sequence)
             .find(wanted)
     };
-    hand(out, found)
+    let result = hand(out, found);
+    drop(state);
+    if let Some(backlog) = backlog {
+        report_timing(now(), |p| p.next(backlog));
+    }
+    result
 }
 extern "system" fn next_reading(
     this: This,
@@ -1852,6 +2164,14 @@ mod host {
         });
     }
 
+    pub(super) fn any_xinput_connected() -> bool {
+        (0..PADS as u32).any(|slot| {
+            let mut state = XINPUT_STATE::default();
+            // SAFETY: room for the state.
+            unsafe { XInputGetState(slot, &mut state) == 0 }
+        })
+    }
+
     pub(super) struct Host {
         /// Pads XInput does not list, and which of them sits in each slot
         /// XInput leaves empty (`0` = none).
@@ -2299,7 +2619,7 @@ mod host {
     }
 
     /// Whether pads are read only while our window has focus
-    /// (`VICTORY_PAD_FOCUS=1`; off by default, as the console reads pads).
+    /// (`VICTORY_PAD_FOCUS=1`; on by default, set `0` to read pads without focus).
     fn pad_needs_focus() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| std::env::var_os("VICTORY_PAD_FOCUS").is_none_or(|v| v != "0"))
@@ -2541,6 +2861,17 @@ mod tests {
         slot::<extern "system" fn(*const Reading) -> u32, _>(reading, 0x10)(reading);
     }
 
+    fn without_host_mouse<R>(f: impl FnOnce() -> R) -> R {
+        #[cfg(windows)]
+        {
+            mouse::without_host_mouse(f)
+        }
+        #[cfg(not(windows))]
+        {
+            f()
+        }
+    }
+
     #[test]
     fn ordinal_one_resolves_to_create() {
         let r = HleResolver::new(HostPolicy::none());
@@ -2553,99 +2884,103 @@ mod tests {
 
     #[test]
     fn pads_connect_report_and_disconnect() {
-        let (hub, host) = fake();
-        let log = Log::default();
-        register(hub, GAMEPAD_KIND, 2, &log);
-        // Blocking enumeration ran before registration returned: with no
-        // host pad the keyboard's stand-in is the only one.
-        assert_eq!(*log.lock().unwrap(), [(FALLBACK, STATUS_CONNECTED, 0)]);
+        without_host_mouse(|| {
+            let (hub, host) = fake();
+            let log = Log::default();
+            register(hub, GAMEPAD_KIND, 2, &log);
+            // Blocking enumeration ran before registration returned: with no
+            // host pad the keyboard's stand-in is the only one.
+            assert_eq!(*log.lock().unwrap(), [(FALLBACK, STATUS_CONNECTED, 0)]);
 
-        host.lock().unwrap().pads[1] = Some(PadState {
-            buttons: A,
-            left_x: 0.5,
-            ..Default::default()
+            host.lock().unwrap().pads[1] = Some(PadState {
+                buttons: A,
+                left_x: 0.5,
+                ..Default::default()
+            });
+            hub.poll();
+            assert_eq!(
+                log.lock().unwrap()[1..],
+                [(1, STATUS_CONNECTED, 0), (FALLBACK, 0, STATUS_CONNECTED)]
+            );
+
+            let first = current(hub, GAMEPAD_KIND, 1).unwrap();
+            assert_eq!(pad(first).buttons, A);
+            assert_eq!(pad(first).left_x, 0.5);
+            // No change, no new reading.
+            hub.poll();
+            let again = current(hub, GAMEPAD_KIND, 1).unwrap();
+            assert_eq!(again, first);
+            release(again);
+
+            std::thread::sleep(Duration::from_millis(2));
+            host.lock().unwrap().pads[1].as_mut().unwrap().buttons = B;
+            hub.poll();
+            let second = current(hub, GAMEPAD_KIND, 1).unwrap();
+            assert_eq!(pad(second).buttons, B);
+            let (t1, s1) = stamp(first);
+            let (t2, s2) = stamp(second);
+            assert!(t2 > t1 && s2 == s1 + 1);
+            assert!(t2 <= now());
+
+            // The title's edge check: previous of current, and back again.
+            assert_eq!(walk(hub, 0x30, second), Ok(first));
+            assert_eq!(walk(hub, 0x28, first), Ok(second));
+            assert_eq!(walk(hub, 0x28, second), Err(READING_NOT_FOUND));
+            assert_eq!(walk(hub, 0x30, first), Err(READING_NOT_FOUND));
+            for r in [first, first, second, second] {
+                release(r);
+            }
+
+            host.lock().unwrap().pads[1] = None;
+            hub.poll();
+            assert_eq!(
+                log.lock().unwrap()[3..],
+                [(1, 0, STATUS_CONNECTED), (FALLBACK, STATUS_CONNECTED, 0)]
+            );
+            assert_eq!(current(hub, GAMEPAD_KIND, 1), Err(DEVICE_DISCONNECTED));
+            // The stand-in is back, at rest.
+            let rest = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+            assert_eq!(pad(rest), PadState::default());
+            release(rest);
         });
-        hub.poll();
-        assert_eq!(
-            log.lock().unwrap()[1..],
-            [(1, STATUS_CONNECTED, 0), (FALLBACK, 0, STATUS_CONNECTED)]
-        );
-
-        let first = current(hub, GAMEPAD_KIND, 1).unwrap();
-        assert_eq!(pad(first).buttons, A);
-        assert_eq!(pad(first).left_x, 0.5);
-        // No change, no new reading.
-        hub.poll();
-        let again = current(hub, GAMEPAD_KIND, 1).unwrap();
-        assert_eq!(again, first);
-        release(again);
-
-        std::thread::sleep(Duration::from_millis(2));
-        host.lock().unwrap().pads[1].as_mut().unwrap().buttons = B;
-        hub.poll();
-        let second = current(hub, GAMEPAD_KIND, 1).unwrap();
-        assert_eq!(pad(second).buttons, B);
-        let (t1, s1) = stamp(first);
-        let (t2, s2) = stamp(second);
-        assert!(t2 > t1 && s2 == s1 + 1);
-        assert!(t2 <= now());
-
-        // The title's edge check: previous of current, and back again.
-        assert_eq!(walk(hub, 0x30, second), Ok(first));
-        assert_eq!(walk(hub, 0x28, first), Ok(second));
-        assert_eq!(walk(hub, 0x28, second), Err(READING_NOT_FOUND));
-        assert_eq!(walk(hub, 0x30, first), Err(READING_NOT_FOUND));
-        for r in [first, first, second, second] {
-            release(r);
-        }
-
-        host.lock().unwrap().pads[1] = None;
-        hub.poll();
-        assert_eq!(
-            log.lock().unwrap()[3..],
-            [(1, 0, STATUS_CONNECTED), (FALLBACK, STATUS_CONNECTED, 0)]
-        );
-        assert_eq!(current(hub, GAMEPAD_KIND, 1), Err(DEVICE_DISCONNECTED));
-        // The stand-in is back, at rest.
-        let rest = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
-        assert_eq!(pad(rest), PadState::default());
-        release(rest);
     }
 
     #[test]
     fn keys_feed_the_keyboard_and_the_stand_in_pad() {
-        let (hub, host) = fake();
-        let log = Log::default();
-        register(hub, KEYBOARD_KIND, 2, &log);
-        assert_eq!(*log.lock().unwrap(), [(KEYBOARD, STATUS_CONNECTED, 0)]);
+        without_host_mouse(|| {
+            let (hub, host) = fake();
+            let log = Log::default();
+            register(hub, KEYBOARD_KIND, 2, &log);
+            assert_eq!(*log.lock().unwrap(), [(KEYBOARD, STATUS_CONNECTED, 0)]);
 
-        let keys = vec![key(b'W'), key(0x0D), key(b'L'), key(b'C')];
-        host.lock().unwrap().keys = keys.clone();
-        hub.poll();
-        let r = current(hub, KEYBOARD_KIND, KEYBOARD).unwrap();
-        let count = slot::<extern "system" fn(*const Reading) -> u32, _>(r, 0x70);
-        let state =
-            slot::<extern "system" fn(*const Reading, u32, *mut KeyState) -> u32, _>(r, 0x78);
-        assert_eq!(count(r), 4);
-        let mut got = [KeyState::default(); 8];
-        assert_eq!(state(r, 8, got.as_mut_ptr()), 4);
-        assert_eq!(got[..4], keys[..]);
-        release(r);
+            let keys = vec![key(b'W'), key(0x0D), key(b'L'), key(b'C')];
+            host.lock().unwrap().keys = keys.clone();
+            hub.poll();
+            let r = current(hub, KEYBOARD_KIND, KEYBOARD).unwrap();
+            let count = slot::<extern "system" fn(*const Reading) -> u32, _>(r, 0x70);
+            let state =
+                slot::<extern "system" fn(*const Reading, u32, *mut KeyState) -> u32, _>(r, 0x78);
+            assert_eq!(count(r), 4);
+            let mut got = [KeyState::default(); 8];
+            assert_eq!(state(r, 8, got.as_mut_ptr()), 4);
+            assert_eq!(got[..4], keys[..]);
+            release(r);
 
-        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
-        assert_eq!(
-            pad(r),
-            PadState {
-                buttons: A,
-                left_y: 1.0,
-                right_x: 1.0,
-                right_trigger: 1.0,
-                ..Default::default()
-            }
-        );
-        release(r);
-        // A keyboard reading is no gamepad reading.
-        assert_eq!(current(hub, GAMEPAD_KIND, KEYBOARD), Err(READING_NOT_FOUND));
+            let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+            assert_eq!(
+                pad(r),
+                PadState {
+                    buttons: A,
+                    left_y: 1.0,
+                    right_x: 1.0,
+                    right_trigger: 1.0,
+                    ..Default::default()
+                }
+            );
+            release(r);
+            // A keyboard reading is no gamepad reading.
+            assert_eq!(current(hub, GAMEPAD_KIND, KEYBOARD), Err(READING_NOT_FOUND));
+        });
     }
 
     /// The keys' axes go into the stand-in's reading where they are further
@@ -2689,37 +3024,39 @@ mod tests {
 
     #[test]
     fn a_host_pad_feeds_the_one_pad_which_never_goes() {
-        let (hub, host) = fake_with(true);
-        let log = Log::default();
-        register(hub, GAMEPAD_KIND, 2, &log);
-        assert_eq!(*log.lock().unwrap(), [(FALLBACK, STATUS_CONNECTED, 0)]);
-        let pad = |hub: &Hub| match &hub.state().slots[FALLBACK].history.back().unwrap().value {
-            Value::Pad(p) => *p,
-            Value::Keys(_) => unreachable!(),
-        };
-        host.lock().unwrap().keys = vec![key(b'D')];
-        hub.poll();
-        assert_eq!(pad(hub).left_x, 1.0);
-        // A pad is switched on, in any slot: its input arrives, beside the
-        // keyboard's, and no device comes or goes.
-        host.lock().unwrap().pads[2] = Some(PadState {
-            buttons: A,
-            left_y: -0.5,
-            ..Default::default()
+        without_host_mouse(|| {
+            let (hub, host) = fake_with(true);
+            let log = Log::default();
+            register(hub, GAMEPAD_KIND, 2, &log);
+            assert_eq!(*log.lock().unwrap(), [(FALLBACK, STATUS_CONNECTED, 0)]);
+            let pad = |hub: &Hub| match &hub.state().slots[FALLBACK].history.back().unwrap().value {
+                Value::Pad(p) => *p,
+                Value::Keys(_) => unreachable!(),
+            };
+            host.lock().unwrap().keys = vec![key(b'D')];
+            hub.poll();
+            assert_eq!(pad(hub).left_x, 1.0);
+            // A pad is switched on, in any slot: its input arrives, beside the
+            // keyboard's, and no device comes or goes.
+            host.lock().unwrap().pads[2] = Some(PadState {
+                buttons: A,
+                left_y: -0.5,
+                ..Default::default()
+            });
+            hub.poll();
+            let p = pad(hub);
+            assert_eq!((p.buttons, p.left_x, p.left_y), (A, 1.0, -0.5));
+            let device: *const Device = &hub.devices[FALLBACK];
+            set_rumble(device, &[1.0, 0.0, 0.0, 0.0]);
+            assert_eq!(host.lock().unwrap().rumble, [(2, u16::MAX, 0)]);
+            // And off again.
+            host.lock().unwrap().pads[2] = None;
+            host.lock().unwrap().keys.clear();
+            hub.poll();
+            assert_eq!(pad(hub), PadState::default());
+            assert_eq!(log.lock().unwrap().len(), 1);
+            assert!(!hub.state().slots[2].connected);
         });
-        hub.poll();
-        let p = pad(hub);
-        assert_eq!((p.buttons, p.left_x, p.left_y), (A, 1.0, -0.5));
-        let device: *const Device = &hub.devices[FALLBACK];
-        set_rumble(device, &[1.0, 0.0, 0.0, 0.0]);
-        assert_eq!(host.lock().unwrap().rumble, [(2, u16::MAX, 0)]);
-        // And off again.
-        host.lock().unwrap().pads[2] = None;
-        host.lock().unwrap().keys.clear();
-        hub.poll();
-        assert_eq!(pad(hub), PadState::default());
-        assert_eq!(log.lock().unwrap().len(), 1);
-        assert!(!hub.state().slots[2].connected);
     }
 
     #[test]
@@ -2875,34 +3212,36 @@ mod tests {
         assert_eq!(mapped.right_trigger, 0.0);
 
         // Mouse pad merges cleanly into the stand-in pad.
-        let (hub, host) = fake_with(true);
-        {
-            let mut h = host.lock().unwrap();
-            h.keys = vec![key(b'W')];
-            h.mouse = PadState {
-                buttons: RIGHT_STICK,
-                left_trigger: 1.0,
-                right_trigger: 1.0,
-                right_x: 0.75,
-                right_y: -0.25,
-                ..Default::default()
-            };
-        }
-        hub.poll();
-        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
-        let got = pad(r);
-        assert_eq!(got.buttons, RIGHT_STICK);
-        assert_eq!(
-            (
-                got.left_y,
-                got.left_trigger,
-                got.right_trigger,
-                got.right_x,
-                got.right_y
-            ),
-            (1.0, 1.0, 1.0, 0.75, -0.25)
-        );
-        release(r);
+        without_host_mouse(|| {
+            let (hub, host) = fake_with(true);
+            {
+                let mut h = host.lock().unwrap();
+                h.keys = vec![key(b'W')];
+                h.mouse = PadState {
+                    buttons: RIGHT_STICK,
+                    left_trigger: 1.0,
+                    right_trigger: 1.0,
+                    right_x: 0.75,
+                    right_y: -0.25,
+                    ..Default::default()
+                };
+            }
+            hub.poll();
+            let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+            let got = pad(r);
+            assert_eq!(got.buttons, RIGHT_STICK);
+            assert_eq!(
+                (
+                    got.left_y,
+                    got.left_trigger,
+                    got.right_trigger,
+                    got.right_x,
+                    got.right_y
+                ),
+                (1.0, 1.0, 1.0, 0.75, -0.25)
+            );
+            release(r);
+        });
 
         let mut look = MouseLook::default();
         let (rx, ry) = look.step(20, -10, POLL, 1.0, false);

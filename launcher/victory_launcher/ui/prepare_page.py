@@ -44,12 +44,14 @@ class PreparePage(Gtk.Box):
         on_build_env_changed: Callable[[bool, str], None],
         on_install_missing: Callable[[], None],
         on_create_distrobox: Callable[[], None],
+        on_nix_shell_changed: Callable[[str], None],
     ) -> None:
         super().__init__(orientation=Gtk.Orientation.VERTICAL, vexpand=True, hexpand=True)
         self._on_run_step = on_run_step
         self._on_run_missing = on_run_missing
         self._on_stop_task = on_stop_task
         self._on_build_env_changed = on_build_env_changed
+        self._on_nix_shell_changed = on_nix_shell_changed
         self._updating_env = False
         self._distroboxes: list[str] = []
         self._task_running = False
@@ -86,9 +88,9 @@ class PreparePage(Gtk.Box):
 
         # --- Missing host programs (filled from setup.sh's "install first:" lines) ---
         self._missing_group = Adw.PreferencesGroup(
-            title="Missing Programs",
+            title="Setup Dependencies",
             description=esc(
-                "Setup stopped because these are not installed. The launcher can install them for you; "
+                "Setup requires these programs or library versions. The launcher can install or update them; "
                 "your password is asked for by the system, not by the launcher."
             ),
         )
@@ -110,8 +112,8 @@ class PreparePage(Gtk.Box):
         env_group = Adw.PreferencesGroup(
             title="Build Environment",
             description=esc(
-                "Applies to ./setup.sh and ./build.sh only. Playing, translating shaders, and warming pipelines always "
-                "run directly on your host."
+                "Distrobox applies to setup and builds only. An explicit Nix shell instead applies to setup, builds, "
+                "shader translation, pipeline warming and play."
             ),
         )
         self._use_db_row = make_switch_row(
@@ -138,6 +140,11 @@ class PreparePage(Gtk.Box):
         self._create_db_row.add_suffix(create_btn)
         self._step_buttons.append(create_btn)
         env_group.add(self._create_db_row)
+        self._nix_row = Adw.EntryRow(title="Nix shell file (optional)")
+        self._nix_row.set_show_apply_button(True)
+        self._nix_row.set_tooltip_text("Path to your trusted shell.nix, relative to the checkout or absolute. Blank disables Nix.")
+        self._nix_row.connect("apply", lambda row: self._on_nix_shell_changed(row.get_text()))
+        env_group.add(self._nix_row)
         page.add(env_group)
 
         # --- Individual Prepare Steps ---
@@ -146,9 +153,10 @@ class PreparePage(Gtk.Box):
         step_defs = [
             ("setup", "1. Full Setup (./setup.sh)", "Downloads & builds MSVC SDK, DXC, patched Mesa RADV, vkd3d-proton, prefix & VIctory.", "Run Setup"),
             ("fsr4", "2. Install AMD FSR 4 & Frame Gen (./setup.sh fsr4)", "Fetches FidelityFX FSR 4 upscaler & frame-generation DLLs into deps/fsr4/.", "Install FSR 4"),
-            ("build", "3. Build VIctory Binary (./build.sh build)", "Compiles victory.exe and updates victory.source to match HEAD.", "Build"),
-            ("shaders", "4. Translate Game Shaders (./run.sh shaders)", "Translates shaders from your game dump into local/cache/shaders/.", "Run Shaders"),
-            ("warm", "5. Warm GPU Pipelines (./run.sh warm)", "Pre-compiles known pipelines so gameplay avoids shader-compilation hitches.", "Run Warm"),
+            ("xess", "3. Install Intel XeSS (./setup.sh xess)", "Fetches Intel XeSS Super Resolution (libxess.dll) into deps/xess/.", "Install XeSS"),
+            ("build", "4. Build VIctory Binary (./build.sh build)", "Compiles victory.exe and updates victory.source to match HEAD.", "Build"),
+            ("shaders", "5. Translate Game Shaders (./run.sh shaders)", "Translates shaders from your game dump into local/cache/shaders/.", "Run Shaders"),
+            ("warm", "6. Warm GPU Pipelines (./run.sh warm)", "Pre-compiles known pipelines so gameplay avoids shader-compilation hitches.", "Run Warm"),
         ]
         for step_id, title, subtitle, btn_label in step_defs:
             row = make_action_row(title, subtitle)
@@ -168,18 +176,26 @@ class PreparePage(Gtk.Box):
         adv_group = Adw.PreferencesGroup(title=esc("Driver & Prefix Maintenance"))
         exp = make_expander_row(
             "Individual Component Steps",
-            "Rebuild patched Mesa, vkd3d-proton, or refresh the Wine prefix independently.",
+            "Rebuild patched Mesa, vkd3d-proton, DLLs, or refresh the Wine prefix independently.",
         )
+        self._adv_expander = exp
+        self._component_rows: dict[str, tuple[Adw.ActionRow, Gtk.Label]] = {}
         for step_id, title, sub, lbl in (
             ("mesa", "Rebuild Patched Mesa RADV (./setup.sh mesa)", "Rebuilds Mesa into deps/mesa-inst/ (keeps pipelines when RADV_BUILD_ID is unchanged).", "Rebuild Mesa"),
             ("vkd3d", "Rebuild vkd3d-proton (./setup.sh vkd3d)", "Rebuilds D3D12 translation DLLs and updates the Wine prefix.", "Rebuild vkd3d"),
+            ("dlls", "Refresh Core DLLs (./setup.sh dlls)", "Downloads or verifies DXC, DXGI, and d3dcompiler_47.dll against setup.sh.", "Refresh DLLs"),
             ("prefix", "Refresh Wine Prefix (./setup.sh prefix)", "Creates or updates local/prefix with vkd3d, DXGI, and FSR 4 DLLs.", "Refresh Prefix"),
         ):
             r = make_action_row(title, sub)
+            p = Gtk.Label(label="…", valign=Gtk.Align.CENTER)
+            p.add_css_class("status-pill")
+            p.add_css_class("pill-neutral")
             b = Gtk.Button(label=lbl, valign=Gtk.Align.CENTER)
             b.connect("clicked", lambda _b, sid=step_id: self._on_run_step(sid))
+            r.add_suffix(p)
             r.add_suffix(b)
             exp.add_row(r)
+            self._component_rows[step_id] = (r, p)
             self._step_buttons.append(b)
         adv_group.add(exp)
         page.add(adv_group)
@@ -210,6 +226,9 @@ class PreparePage(Gtk.Box):
         console_group.add(scroller)
         page.add(console_group)
 
+    def set_nix_shell(self, value: str) -> None:
+        self._nix_row.set_text(value)
+
     def set_distroboxes(self, containers: list[str], *, selected: str, use_distrobox: bool) -> None:
         self._updating_env = True
         try:
@@ -231,13 +250,25 @@ class PreparePage(Gtk.Box):
         finally:
             self._updating_env = False
 
-    def show_missing_programs(self, names: list[str], target: str) -> None:
-        """Show what setup.sh asked for and where Install will put it (`target`), or hide when empty."""
+    def show_missing_programs(self, names: list[str], target: str, outdated: dict[str, str] | None = None) -> None:
+        """Show missing or outdated dependencies and where Install will put them."""
         if not names:
             self._missing_group.set_visible(False)
             return
-        self._missing_row.set_title(f"{len(names)} Missing")
-        self._missing_row.set_subtitle(f"{' '.join(names)}\nInstalls {target}.")
+        outdated = outdated or {}
+        old = [name for name in names if name in outdated]
+        missing = [name for name in names if name not in outdated]
+        parts = []
+        if missing:
+            parts.append("Missing or unavailable: " + " ".join(missing))
+        if old:
+            parts.extend(f"{name}: {outdated[name]}" for name in old)
+            parts.append("If no newer package is available, use a newer supported build environment.")
+        parts.append(target + ".")
+        self._missing_row.set_title(f"{len(missing)} Missing / {len(old)} Outdated" if old else f"{len(missing)} Missing")
+        self._missing_row.set_subtitle(esc("\n".join(parts)))
+        self._install_missing_btn.set_label("Install / Update" if old else "Install")
+        self._install_missing_btn.set_visible(not target.startswith("Add these dependencies"))
         self._missing_group.set_visible(True)
 
     def _emit_env_changed(self, *_args: object) -> None:
@@ -249,6 +280,13 @@ class PreparePage(Gtk.Box):
         name = self._distroboxes[idx] if (self._distroboxes and 0 <= idx < len(self._distroboxes)) else ""
         self._on_build_env_changed(use_db, name)
 
+    def _set_pill(self, pill: Gtk.Label, status: StepStatus) -> None:
+        label, cls = _step_badge(status)
+        pill.set_label(label)
+        for old in ("pill-ok", "pill-error", "pill-warning", "pill-neutral"):
+            pill.remove_css_class(old)
+        pill.add_css_class(cls)
+
     def update_readiness(self, readiness: ReadinessReport | None) -> None:
         if readiness is None:
             self._auto_row.set_subtitle("Select a valid VIctory-xmem repository first.")
@@ -256,16 +294,80 @@ class PreparePage(Gtk.Box):
             return
 
         by_id = {item.step_id: item for item in readiness.items}
+        # Synthesize overall status for step 1 ("setup") from granular component statuses when not fresh.
+        if "setup" in self._step_rows:
+            row, pill, _btn = self._step_rows["setup"]
+            setup_item = by_id.get("setup")
+            if setup_item is not None:
+                row.set_subtitle(esc(setup_item.summary))
+                self._set_pill(pill, setup_item.status)
+            else:
+                needed_components = [
+                    s for s in ("sdk", "dlls", "mesa", "vkd3d", "prefix") if s in readiness.missing_prepare_steps
+                ]
+                if needed_components:
+                    row.set_subtitle(esc(f"Needs re-run: {', '.join(needed_components)} (see Driver & Prefix Maintenance below)."))
+                    self._set_pill(pill, StepStatus.NEEDS_ACTION)
+                else:
+                    row.set_subtitle(esc("Patched Mesa RADV, vkd3d-proton, SDK, DLLs, and Wine prefix are up to date."))
+                    self._set_pill(pill, StepStatus.OK)
+
         for step_id, (row, pill, _btn) in self._step_rows.items():
+            if step_id == "setup":
+                continue
             item = by_id.get(step_id)
             if item is None:
                 continue
-            row.set_subtitle(item.summary)
-            label, cls = _step_badge(item.status)
-            pill.set_label(label)
-            for old in ("pill-ok", "pill-error", "pill-warning", "pill-neutral"):
-                pill.remove_css_class(old)
-            pill.add_css_class(cls)
+            row.set_subtitle(esc(item.summary))
+            self._set_pill(pill, item.status)
+
+        comp_statuses: dict[str, tuple[StepStatus, str]] = {
+            "mesa": (
+                StepStatus.NEEDS_ACTION if (not readiness.mesa_icd_exists or readiness.mesa_stale) else StepStatus.OK,
+                readiness.mesa_reason
+                or (
+                    "Patched Mesa RADV is missing — run ./setup.sh mesa."
+                    if not readiness.mesa_icd_exists
+                    else "Matches patches/mesa.patch and setup.sh."
+                ),
+            ),
+            "vkd3d": (
+                StepStatus.NEEDS_ACTION if (not readiness.prefix_exists or readiness.vkd3d_stale) else StepStatus.OK,
+                readiness.vkd3d_reason
+                or (
+                    "vkd3d-proton (d3d12.dll) is missing — run ./setup.sh vkd3d."
+                    if not readiness.prefix_exists
+                    else "Matches patches/vkd3d.patch and prefix DLLs."
+                ),
+            ),
+            "dlls": (
+                StepStatus.NEEDS_ACTION if (not readiness.dxc_exists or readiness.dlls_stale) else StepStatus.OK,
+                readiness.dlls_reason
+                or (
+                    "DXC / DXGI / d3dcompiler_47 DLLs are missing — run ./setup.sh dlls."
+                    if not readiness.dxc_exists
+                    else "DXC, DXGI, and d3dcompiler_47 match setup.sh."
+                ),
+            ),
+            "prefix": (
+                StepStatus.NEEDS_ACTION if (not readiness.prefix_exists or readiness.prefix_stale) else StepStatus.OK,
+                readiness.prefix_reason
+                or (
+                    "Wine prefix has not been created yet — run ./setup.sh prefix."
+                    if not readiness.prefix_exists
+                    else "Wine prefix DLLs match deps/."
+                ),
+            ),
+        }
+        any_component_needed = False
+        for step_id, (row, pill) in self._component_rows.items():
+            status, summary = comp_statuses[step_id]
+            row.set_subtitle(esc(summary))
+            self._set_pill(pill, status)
+            if status is StepStatus.NEEDS_ACTION:
+                any_component_needed = True
+        if any_component_needed:
+            self._adv_expander.set_expanded(True)
 
         missing = readiness.missing_prepare_steps
         if missing:

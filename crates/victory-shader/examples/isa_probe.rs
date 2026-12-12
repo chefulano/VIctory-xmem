@@ -16,19 +16,26 @@ use victory_shader::emit::host::{Host, stub_ps, stub_vs};
 fn main() {
     victory_shader::emit::set_host_max_wave(64);
     victory_shader::emit::set_host_rdna(true);
+    if std::env::var_os("VICTORY_RADV_BRIDGES").is_none_or(|v| v != "0") {
+        victory_shader::emit::set_host_radv(true);
+    }
     if std::env::var_os("VICTORY_BVH_HARDWARE").is_some_and(|v| v == "1") {
         victory_shader::emit::set_host_bvh(true);
     }
     if std::env::var("K_RECORDS").map_or(true, |v| v != "0") {
         let views = 1u32 << 21;
         victory_shader::emit::set_view_heap_limit(views - 1);
-        victory_shader::emit::set_records(
-            views - 1 - (2 * victory_shader::emit::RECORDS_CHUNKS + 2),
-        );
+        victory_shader::emit::set_records(views - 1 - victory_shader::emit::RECORDS_RESERVED);
         victory_shader::emit::set_record_twins(victory_shader::emit::RECORD_TWINS);
         // As the game does (`descriptor/host.rs`): the record is read in the
         // host's copy of the view heap, or the code shown is not this fork's.
         victory_shader::emit::set_records_copy(true);
+        if std::env::var("K_VSHARP").map_or(true, |v| v != "0") {
+            victory_shader::emit::set_records_vsharp(true);
+            if std::env::var("K_TSHARP").map_or(true, |v| v != "0") {
+                victory_shader::emit::set_records_tsharp(true);
+            }
+        }
     }
     let host = match Host::new(false) {
         Ok(host) => host,

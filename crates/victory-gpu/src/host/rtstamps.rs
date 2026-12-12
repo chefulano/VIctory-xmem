@@ -161,9 +161,24 @@ fn sums() -> std::sync::MutexGuard<'static, Option<Sums>> {
     SUMS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Off,
+    All,
+    Rt,
+}
+
+fn mode() -> Mode {
+    static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var_os("VICTORY_RT_STAMPS").as_deref().and_then(|v| v.to_str()) {
+        Some("1") => Mode::All,
+        Some("rt") => Mode::Rt,
+        _ => Mode::Off,
+    })
+}
+
 pub(crate) fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_STAMPS").is_some_and(|v| v == "1"))
+    mode() != Mode::Off
 }
 
 fn ring() -> Option<&'static Ring> {
@@ -243,10 +258,24 @@ fn take(ring: &Ring, n: usize) -> usize {
 /// The first stamp of a dispatch about to be recorded into `list`; the pair's
 /// place, for [`after`].
 pub(crate) fn before(list: &ID3D12GraphicsCommandList) -> Option<usize> {
+    before_kind(list, || Kind::Other)
+}
+
+pub(crate) fn before_kind(list: &ID3D12GraphicsCommandList, kind: impl FnOnce() -> Kind) -> Option<usize> {
+    match mode() {
+        Mode::Off => None,
+        Mode::Rt if kind() == Kind::Other => None,
+        _ => start(list),
+    }
+}
+
+/// Stamps around the host's own structure work recorded into `list` until
+/// the scope is dropped (one pair for all of it), under `label`.
+pub(crate) fn host_build<'a>(list: &'a ID3D12GraphicsCommandList, label: &'static str) -> Option<Scope<'a>> {
     if !on() {
         return None;
     }
-    start(list)
+    start(list).map(|pair| Scope(Some((list, pair, label, 1)), None))
 }
 
 fn start(list: &ID3D12GraphicsCommandList) -> Option<usize> {

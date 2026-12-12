@@ -1,0 +1,1003 @@
+diff --git a/crates/victory-gpu/src/records.rs b/crates/victory-gpu/src/records.rs
+index 895a0c3..bafb387 100644
+--- a/crates/victory-gpu/src/records.rs
++++ b/crates/victory-gpu/src/records.rs
+@@ -14,6 +14,7 @@ pub(crate) const SLOTS: u32 = 1 << 20;
+ pub(crate) const RESERVED: u32 = 2 * victory_shader::emit::RECORDS_CHUNKS + 2;
+ pub(crate) const BUFFER: u32 = 1 << 31;
+ pub(crate) const UNCOVERED: u32 = 1 << 30;
++const RESOLVED_SLOT: u32 = victory_shader::emit::RECORD_RESOLVED_SLOT;
+ pub(crate) const SLOT: u32 = victory_shader::emit::RECORD_SLOTS;
+ const ROW: usize = 16;
+ const ROWS: usize =
+@@ -855,21 +856,27 @@ pub(crate) fn told(heap: &Heap, index: u32, handle: u64) {
+ 
+ fn told_at(c: &Canon, cell: &AtomicU32, handle: u64) -> (u64, u64) {
+     let words = read(handle);
+-    let viewed = viewed(&words);
+-    if !viewed && cell.load(Relaxed) == 0 {
+-        return (0, 0);
++    let (_, moved, stood) = told_at_words(c, cell, &words);
++    (moved, stood)
++}
++
++fn told_at_words(c: &Canon, cell: &AtomicU32, words: &[u32; 4]) -> (u32, u64, u64) {
++    let viewed = viewed(words);
++    let cur = cell.load(Relaxed);
++    if !viewed && cur == 0 {
++        return (0, 0, 0);
+     }
+     let mut slot = 0;
+     if viewed {
+         let key = key_of(words[1], words[2]);
+-        slot = resolve(c, &words);
+-        if slot == cell.load(Relaxed) {
+-            return (0, 0);
++        slot = resolve(c, words);
++        if slot == cur {
++            return (slot, 0, 0);
+         }
+         let mut tries = 0;
+         while slot != 0 && !c.hold(slot, key) {
+             tries += 1;
+-            slot = if tries < 4 { made(c, key, &words) } else { 0 };
++            slot = if tries < 4 { made(c, key, words) } else { 0 };
+         }
+     }
+     let old = cell.swap(slot, AcqRel);
+@@ -886,7 +893,7 @@ fn told_at(c: &Canon, cell: &AtomicU32, handle: u64) -> (u64, u64) {
+             && words[3] & BUFFER == 0
+             && c.host.stand_in(slot, old),
+     );
+-    (1, stood)
++    (slot, 1, stood)
+ }
+ 
+ pub(crate) fn forgotten(i: u32, generation: u32) {
+@@ -969,29 +976,42 @@ pub(crate) fn round(required: bool) {
+             let first = heap.audited.load(Relaxed) % count;
+             let len = AUDIT.min(count - first);
+             heap.audited.store((first + len) % count, Relaxed);
+-            runs.push((first, len));
++            push_non_overlapping(&mut runs, first, len);
+             sweep += count.div_ceil(AUDIT) + 1;
+         }
+         all += runs.iter().map(|&(_, n)| u64::from(n)).sum::<u64>();
+         const A_JOB: usize = 64;
+         let cells: &[AtomicU32] = &heap.named;
++        let carry_ranges = victory_shader::emit::records_carry_ranges();
+         crate::jobs::each_view(true, runs.len().div_ceil(A_JOB), &|n| {
+             let (mut moved, mut stood) = (0u64, 0u64);
+             for &(first, len) in runs.chunks(A_JOB).nth(n).unwrap_or_default() {
+                 let end = (first + len).min(count);
+-                if let Some(at) = copy
+-                    && first < end
+-                {
+-                    let (from, bytes) = (u64::from(first) * 32, (end - first) as usize * 32);
+-                    // SAFETY: the title's heap and our copy of it, both as
+-                    // long as `count` records.
+-                    unsafe { copy_slots((start + from) as usize, at + from as usize, bytes) };
+-                }
+-                for index in first..end {
+-                    if let Some(cell) = cells.get(index as usize) {
+-                        let (m, s) = told_at(c, cell, start + u64::from(index) * 32);
+-                        moved += m;
+-                        stood += s;
++                if let Some(at) = copy {
++                    for index in first..end {
++                        let off = index as usize * 32;
++                        // SAFETY: the title's heap and our copy of it both hold
++                        // `count` 32-byte records, and `runs` are pairwise disjoint.
++                        let mut words = unsafe { load_slot(start as usize + off) };
++                        let resolved = if let Some(cell) = cells.get(index as usize) {
++                            let head = [words[0], words[1], words[2], words[3]];
++                            let (slot, m, s) = told_at_words(c, cell, &head);
++                            moved += m;
++                            stood += s;
++                            slot
++                        } else {
++                            0
++                        };
++                        encode_heap_copy_slot(&mut words, resolved, carry_ranges);
++                        unsafe { store_slot(at + off, &words) };
++                    }
++                } else {
++                    for index in first..end {
++                        if let Some(cell) = cells.get(index as usize) {
++                            let (m, s) = told_at(c, cell, start + u64::from(index) * 32);
++                            moved += m;
++                            stood += s;
++                        }
+                     }
+                 }
+             }
+@@ -1012,6 +1032,99 @@ pub(crate) fn round(required: bool) {
+     }
+ }
+ 
++/// Appends the parts of `[first, first + len)` that do not overlap the sorted,
++/// disjoint dirty runs already in `runs`, so parallel workers in `round()`
++/// never race on the same slot index.
++fn push_non_overlapping(runs: &mut Vec<(u32, u32)>, first: u32, len: u32) {
++    let end = first.saturating_add(len);
++    if first >= end {
++        return;
++    }
++    let mut cur = first;
++    let orig = runs.len();
++    for i in 0..orig {
++        let (r_start, r_len) = runs[i];
++        let r_end = r_start.saturating_add(r_len);
++        if r_end <= cur {
++            continue;
++        }
++        if r_start >= end {
++            break;
++        }
++        if cur < r_start {
++            runs.push((cur, r_start - cur));
++        }
++        cur = r_end;
++        if cur >= end {
++            return;
++        }
++    }
++    if cur < end {
++        runs.push((cur, end - cur));
++    }
++}
++
++#[inline]
++unsafe fn load_slot(from: usize) -> [u32; 8] {
++    use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_storeu_si256};
++    let mut out = [0u32; 8];
++    // SAFETY: caller guarantees `from` is readable for 32 bytes; AVX is enabled.
++    unsafe {
++        let v = _mm256_loadu_si256(from as *const __m256i);
++        _mm256_storeu_si256(out.as_mut_ptr().cast::<__m256i>(), v);
++    }
++    out
++}
++
++#[inline]
++unsafe fn store_slot(to: usize, words: &[u32; 8]) {
++    use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_storeu_si256};
++    // SAFETY: caller guarantees `to` is writable for 32 bytes; AVX is enabled.
++    unsafe {
++        let v = _mm256_loadu_si256(words.as_ptr().cast::<__m256i>());
++        _mm256_storeu_si256(to as *mut __m256i, v);
++    }
++}
++
++/// Encodes a 32-byte view record for `heap_copy`:
++/// - Pre-decodes valid raw/constant buffers into words 4..7 (`[base, len, chunk, vBUF]`),
++///   or clears words 6..7 to 0 for non-buffer slots while keeping `carried_places` in words 4..5.
++/// - Stamps `RESOLVED_SLOT | resolved_slot` into word 3 when `resolved_slot != 0`
++///   (refcounted and mirrored by `told_at_words`), or clears `RESOLVED_SLOT` otherwise.
++fn encode_heap_copy_slot(words: &mut [u32; 8], resolved_slot: u32, carry_ranges: bool) {
++    if carry_ranges {
++        match victory_shader::emit::predecode_buffer_record(words) {
++            Some(tail) => words[4..8].copy_from_slice(&tail),
++            None => {
++                words[6] = 0;
++                words[7] = 0;
++            }
++        }
++    }
++    if resolved_slot != 0 {
++        words[3] = (words[3] & !(SLOT | RESOLVED_SLOT))
++            | (resolved_slot & SLOT)
++            | RESOLVED_SLOT;
++    } else {
++        words[3] &= !RESOLVED_SLOT;
++    }
++}
++
++/// Initial fill of `heap_copy` on creation: pre-decodes all buffer records and
++/// clears `RESOLVED_SLOT` (leaving unaudited texture slots to fall back cleanly
++/// to `PLACES` until `round()` refcounts them).
++unsafe fn init_heap_copy(from: usize, to: usize, bytes: usize) {
++    let carry_ranges = victory_shader::emit::records_carry_ranges();
++    for at in (0..bytes).step_by(32) {
++        // SAFETY: caller guarantees `from` and `to` span `bytes` (multiple of 32).
++        unsafe {
++            let mut words = load_slot(from + at);
++            encode_heap_copy_slot(&mut words, 0, carry_ranges);
++            store_slot(to + at, &words);
++        }
++    }
++}
++
+ /// Copies `bytes` of view records (32-byte slots) from `from` to `to`, a
+ /// slot in one 32-byte load and one 32-byte store: a record the title or
+ /// the host stores whole is never taken as the head of one record beside
+@@ -1121,7 +1234,7 @@ fn heap_copy(start: u64, count: u32) -> Option<usize> {
+     let to = locator(at as u64)?;
+     crate::um::mirror_at(at as u64, bytes as u64)?;
+     // SAFETY: the title's heap of `count` records, and our copy as long.
+-    unsafe { copy_slots(start as usize, at, bytes) };
++    unsafe { init_heap_copy(start as usize, at, bytes) };
+     let words = [from, size, to, 0];
+     // SAFETY: the table's row past its entries and shapes.
+     unsafe { ((row.data + ROWS * ROW) as *mut [u32; 4]).write_volatile(words) };
+@@ -1300,3 +1413,108 @@ pub(crate) fn line(frames: f64) {
+         s[UNMADE]
+     );
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn push_non_overlapping_splits_audit_around_dirty_runs() {
++        let mut runs = vec![(5, 7), (15, 2), (25, 4)];
++        push_non_overlapping(&mut runs, 10, 10);
++        // Original dirty runs: [5,12), [15,17), [25,29). Audit: [10,20).
++        // Added non-overlapping parts: [12,15) and [17,20).
++        assert_eq!(runs, vec![(5, 7), (15, 2), (25, 4), (12, 3), (17, 3)]);
++    }
++
++    #[test]
++    fn encode_heap_copy_slot_handles_textures_buffers_cbvs_and_empty() {
++        use victory_shader::emit::{
++            RECORD_RESOLVED_BUF_TAG, RECORD_TAG, RECORDS_SPACE, record_place_offsets,
++            record_range_words,
++        };
++
++        // 1. Texture with resolved slot: keeps carried_places in words 4..5, clears 6..7, sets RESOLVED_SLOT.
++        let places = record_place_offsets(42, 7);
++        let mut tex = [
++            RECORD_TAG,
++            42,
++            7,
++            99,
++            places[0],
++            places[1],
++            0xDEAD_BEEF,
++            0xCAFE_BABE,
++        ];
++        encode_heap_copy_slot(&mut tex, 1234, true);
++        assert_eq!(tex[3], 1234 | RESOLVED_SLOT);
++        assert_eq!(tex[4], places[0]);
++        assert_eq!(tex[5], places[1]);
++        assert_eq!(tex[6], 0);
++        assert_eq!(tex[7], 0);
++
++        // 2. Texture without resolved slot (initial copy): clears RESOLVED_SLOT, preserves places.
++        let mut tex_init = [RECORD_TAG, 42, 7, 99 | RESOLVED_SLOT, places[0], places[1], 1, 2];
++        encode_heap_copy_slot(&mut tex_init, 0, true);
++        assert_eq!(tex_init[3] & RESOLVED_SLOT, 0);
++        assert_eq!(tex_init[4], places[0]);
++        assert_eq!(tex_init[5], places[1]);
++        assert_eq!(tex_init[7], 0);
++
++        // 3. Raw buffer (SRV/UAV): pre-decodes [base, len, chunk, vBUF].
++        let start = u64::from(RECORDS_SPACE) + (3u64 << 31) + 0x1234;
++        let (tail, high) = record_range_words(100, 5, start, 4096);
++        let mut buf = [
++            RECORD_TAG,
++            100,
++            5,
++            BUFFER | high,
++            tail[0],
++            tail[1],
++            tail[2],
++            tail[3],
++        ];
++        encode_heap_copy_slot(&mut buf, 0, true);
++        assert_eq!(buf[3] & RESOLVED_SLOT, 0);
++        assert_eq!(buf[4], 0x1234);
++        assert_eq!(buf[5], 4096);
++        assert_eq!(buf[6], 3);
++        assert_eq!(buf[7], RECORD_RESOLVED_BUF_TAG);
++
++        // 4. Typed buffer: sets BOTH RESOLVED_SLOT and pre-decoded buffer tail.
++        let mut tbuf = [
++            RECORD_TAG,
++            100,
++            5,
++            BUFFER | high | 55,
++            tail[0],
++            tail[1],
++            tail[2],
++            tail[3],
++        ];
++        encode_heap_copy_slot(&mut tbuf, 777, true);
++        assert_eq!(tbuf[3] & RESOLVED_SLOT, RESOLVED_SLOT);
++        assert_eq!(tbuf[3] & SLOT, 777);
++        assert_eq!(tbuf[4], 0x1234);
++        assert_eq!(tbuf[5], 4096);
++        assert_eq!(tbuf[6], 3);
++        assert_eq!(tbuf[7], RECORD_RESOLVED_BUF_TAG);
++
++        // 5. CBV (kind == 1, size >= 16 KiB wide encoding): pre-decodes [base, len, chunk, vBUF].
++        let cbv_addr = u64::from(RECORDS_SPACE) + (1u64 << 31) + 0x400;
++        let cbv_words = crate::descriptor::constant_record(cbv_addr, 32768).unwrap();
++        let mut cbv = [RECORD_TAG, cbv_words[0], cbv_words[1], BUFFER, 0, 0, 0, 0];
++        encode_heap_copy_slot(&mut cbv, 0, true);
++        assert_eq!(cbv[4], 0x400);
++        assert_eq!(cbv[5], 32768);
++        assert_eq!(cbv[6], 1);
++        assert_eq!(cbv[7], RECORD_RESOLVED_BUF_TAG);
++
++        // 6. Empty / garbage slot: clears RESOLVED_SLOT and vBUF tag.
++        let mut junk = [0x1111_2222, 0, 0, RESOLVED_SLOT | 5, 1, 2, 3, RECORD_RESOLVED_BUF_TAG];
++        encode_heap_copy_slot(&mut junk, 0, true);
++        assert_eq!(junk[3] & RESOLVED_SLOT, 0);
++        assert_eq!(junk[6], 0);
++        assert_eq!(junk[7], 0);
++    }
++}
+diff --git a/crates/victory-shader/src/emit/bitcode.rs b/crates/victory-shader/src/emit/bitcode.rs
+index 174d5d8..b96ad04 100644
+--- a/crates/victory-shader/src/emit/bitcode.rs
++++ b/crates/victory-shader/src/emit/bitcode.rs
+@@ -223,6 +223,15 @@ enum MdDef {
+     Node(Vec<Option<Md>>),
+ }
+ 
++struct Shortcut {
++    head: usize,
++    fast_start: usize,
++    fast_end: usize,
++    slow_end: usize,
++    count: usize,
++    cond: V,
++}
++
+ #[derive(Default)]
+ pub(crate) struct Module {
+     types: Vec<TypeDef>,
+@@ -234,7 +243,7 @@ pub(crate) struct Module {
+     func_ids: HashMap<String, u32>,
+     insts: Vec<Inst>,
+     blocks: Vec<Block>,
+-    shortcuts: Vec<(usize, usize, usize, V)>,
++    shortcuts: Vec<Shortcut>,
+     mds: Vec<MdDef>,
+     named: Vec<(String, Vec<Md>)>,
+     /// See [`Tag`]: by instruction.
+@@ -442,9 +451,55 @@ impl Module {
+         self.blocks.len() - 1
+     }
+ 
++    pub(crate) fn block_len(&self, block: usize) -> usize {
++        self.blocks[block].body.len()
++    }
++
++    /// Registers a straight-line fast/slow section in `head` to be split into
++    /// control flow in [`Self::finish_shortcuts`].
++    ///
++    /// - 1-arm (`fast_start == fast_end`): `cond == true` skips `[fast_end..slow_end)`
++    ///   and branches directly to `join`.
++    /// - 2-arm (`fast_start < fast_end`): `cond == true` executes `[fast_start..fast_end)`,
++    ///   `cond == false` executes `[fast_end..slow_end)`, both joining at `join`.
++    ///
++    /// In both forms, `[slow_end..slow_end + count)` must be `count` `Op::Select`
++    /// instructions choosing `(fast_val, slow_val)` on `cond`, which become the
++    /// phis of `join`.
++    pub(crate) fn add_shortcut(
++        &mut self,
++        head: usize,
++        fast_start: usize,
++        fast_end: usize,
++        slow_end: usize,
++        count: usize,
++        cond: V,
++    ) {
++        debug_assert!(fast_start <= fast_end);
++        debug_assert!(fast_end < slow_end);
++        debug_assert_eq!(slow_end + count, self.blocks[head].body.len());
++        self.shortcuts.push(Shortcut {
++            head,
++            fast_start,
++            fast_end,
++            slow_end,
++            count,
++            cond,
++        });
++    }
++
+     pub(crate) fn finish_shortcuts(&mut self) {
+-        for (head, start, end, cond) in std::mem::take(&mut self.shortcuts).into_iter().rev() {
++        for sc in std::mem::take(&mut self.shortcuts).into_iter().rev() {
++            let Shortcut {
++                head,
++                fast_start,
++                fast_end,
++                slow_end,
++                count,
++                cond,
++            } = sc;
+             let (slow, join) = (self.new_block(), self.new_block());
++            let fast_blk = (fast_start < fast_end).then(|| self.new_block());
+             let old = self.blocks[head].term;
+             for &succ in successors(old).iter() {
+                 for &id in &self.blocks[succ].phis {
+@@ -457,19 +512,26 @@ impl Module {
+                     }
+                 }
+             }
+-            let mut rest = self.blocks[head].body.split_off(end);
+-            self.blocks[join].body = rest.split_off(4);
++            let mut rest = self.blocks[head].body.split_off(slow_end);
++            self.blocks[join].body = rest.split_off(count);
++            let fast_pred = fast_blk.unwrap_or(head);
+             for &id in &rest {
+                 let Op::Select(_, fast, cold) = self.insts[id as usize].op else {
+-                    unreachable!()
++                    unreachable!("shortcut join expects Select instructions")
+                 };
+-                self.insts[id as usize].op = Op::Phi(vec![(fast, head), (cold, slow)]);
++                self.insts[id as usize].op = Op::Phi(vec![(fast, fast_pred), (cold, slow)]);
+             }
+             self.blocks[join].phis = rest;
+             self.blocks[join].term = old;
+-            self.blocks[slow].body = self.blocks[head].body.split_off(start);
++            self.blocks[slow].body = self.blocks[head].body.split_off(fast_end);
+             self.blocks[slow].term = Some(Term::Br(join));
+-            self.blocks[head].term = Some(Term::CondBr(cond, join, slow));
++            if let Some(fast) = fast_blk {
++                self.blocks[fast].body = self.blocks[head].body.split_off(fast_start);
++                self.blocks[fast].term = Some(Term::Br(join));
++                self.blocks[head].term = Some(Term::CondBr(cond, fast, slow));
++            } else {
++                self.blocks[head].term = Some(Term::CondBr(cond, join, slow));
++            }
+         }
+     }
+ 
+diff --git a/crates/victory-shader/src/emit/bitcode/opt.rs b/crates/victory-shader/src/emit/bitcode/opt.rs
+index 5b737e3..3b0ba47 100644
+--- a/crates/victory-shader/src/emit/bitcode/opt.rs
++++ b/crates/victory-shader/src/emit/bitcode/opt.rs
+@@ -78,8 +78,10 @@ pub(crate) const FIXED: u32 = 256;
+ pub(crate) const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | DOM_LOADS | FIXED;
+ /// Every pass.
+ pub(crate) const ALL: u32 = MODULE | FIRST | WIDE;
+-/// The established passes. WIDE and DOM_LOADS can be compared separately.
+-pub(crate) const DEFAULT: u32 = ALL & !(WIDE | DOM_LOADS);
++/// The established passes. WIDE is enabled by default (per-dword bounds checks
++/// from `VICTORY_RECORD_RANGES` otherwise prevent NIR from vectorizing scalar
++/// `s_buffer_load_dwordx2..x16` loads). DOM_LOADS can still be toggled separately.
++pub(crate) const DEFAULT: u32 = ALL & !DOM_LOADS;
+ 
+ /// What the instructions a module writes use, of the features a shader
+ /// declares by flag (the validator's "flags must match usage").
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+index d35a7d1..b762984 100644
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -775,6 +775,7 @@ struct Lower<'a> {
+     record_loads: HashMap<(usize, V), [V; 4]>,
+     record_ranges: HashMap<(usize, V), [V; 4]>,
+     record_carried: HashMap<(usize, V), [V; 3]>,
++    record_buf_parts: HashMap<(usize, V), [V; 3]>,
+     /// Ranges found in the host's table ([`Self::record_range`]) and in the
+     /// records ([`Self::record_carried`]).
+     #[cfg(test)]
+@@ -2888,6 +2889,7 @@ impl<'a> Lower<'a> {
+             record_loads: HashMap::new(),
+             record_ranges: HashMap::new(),
+             record_carried: HashMap::new(),
++            record_buf_parts: HashMap::new(),
+             #[cfg(test)]
+             record_ranges_tabled: 0,
+             #[cfg(test)]
+@@ -12789,12 +12791,8 @@ impl<'a> Lower<'a> {
+         }
+     }
+ 
+-    /// Where the record at `locator` is read: in the host's copy of the
+-    /// title's view heap on the card if it holds one of that heap
+-    /// ([`super::shader::RECORDS_COPY_ROW`]: the heap's first locator, its
+-    /// bytes, the copy's first locator), else in title memory.
+-    fn records_copied(&mut self, locator: V) -> V {
+-        let [from, bytes, to, _] = match self.records_copy {
++    fn records_copy_row(&mut self) -> [V; 4] {
++        match self.records_copy {
+             Some(words) => words,
+             None => {
+                 // Once, in the entry block: the same row for every lane.
+@@ -12806,7 +12804,15 @@ impl<'a> Lower<'a> {
+                 self.records_copy = Some(words);
+                 words
+             }
+-        };
++        }
++    }
++
++    /// Where the record at `locator` is read: in the host's copy of the
++    /// title's view heap on the card if it holds one of that heap
++    /// ([`super::shader::RECORDS_COPY_ROW`]: the heap's first locator, its
++    /// bytes, the copy's first locator), else in title memory.
++    fn records_copied(&mut self, locator: V) -> V {
++        let [from, bytes, to, _] = self.records_copy_row();
+         let c = self.cur;
+         let within = self.s.m.bin(c, Bin::Sub, locator, from);
+         let held = self.s.m.cmp(c, pred::IULT, within, bytes);
+@@ -12909,24 +12915,14 @@ impl<'a> Lower<'a> {
+     /// record that names no view or carries no range of its own (words 4 to
+     /// 7 of another record) gives no bytes. Branch-free, and no load waits
+     /// for another but the record's.
+-    fn record_carried(&mut self, locator: V) -> [V; 3] {
+-        use super::shader::{RECORD_RANGE_AT, RECORD_RANGE_HIGH, RECORD_RANGE_MARK, RECORD_TAG};
+-        let key = (self.cur, locator);
+-        if let Some(&range) = self.record_carried.get(&key) {
+-            return range;
+-        }
+-        #[cfg(test)]
+-        {
+-            self.record_ranges_carried += 1;
+-        }
+-        let [tag, first, second, word] = self.record_load(locator);
+-        let h = self.records_handle();
++    /// Decodes a raw/constant buffer's `[lo, hi, len]` from its 8 record words
++    /// `[tag, first, second, word]` and `[start, carried_len, held_first, held_second]`.
++    fn decode_carried_words(&mut self, head: [V; 4], tail: [V; 4]) -> [V; 3] {
++        use super::shader::{RECORD_RANGE_HIGH, RECORD_RANGE_MARK, RECORD_TAG};
++        let [tag, first, second, word] = head;
++        let [start, carried_len, held_first, held_second] = tail;
+         let c = self.cur;
+         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+-        let at = k(self, RECORD_RANGE_AT);
+-        let from = self.record_at(locator);
+-        let at = self.s.m.bin(c, Bin::Add, from, at);
+-        let [start, carried_len, held_first, held_second] = self.raw_words(h, at);
+         // A constant buffer view (kind 1): the address and the size code
+         // its record names (`constant_words` on the host).
+         let (k30, k15, k8, low15, low14, small, zero) = (
+@@ -12966,11 +12962,108 @@ impl<'a> Lower<'a> {
+         let tagged = self.s.m.cmp(c, pred::EQ, tag, expected);
+         let valid = self.s.m.bin(c, Bin::And, tagged, named);
+         let len = self.s.m.select(c, valid, len, zero);
+-        let range = [lo, hi, len];
++        [lo, hi, len]
++    }
++
++    fn record_carried(&mut self, locator: V) -> [V; 3] {
++        use super::shader::RECORD_RANGE_AT;
++        let key = (self.cur, locator);
++        if let Some(&range) = self.record_carried.get(&key) {
++            return range;
++        }
++        #[cfg(test)]
++        {
++            self.record_ranges_carried += 1;
++        }
++        let head = self.record_load(locator);
++        let h = self.records_handle();
++        let c = self.cur;
++        let at = self.s.m.i32(RECORD_RANGE_AT);
++        let from = self.record_at(locator);
++        let at = self.s.m.bin(c, Bin::Add, from, at);
++        let tail = self.raw_words(h, at);
++        let range = self.decode_carried_words(head, tail);
+         self.record_carried.insert(key, range);
+         range
+     }
+ 
++    /// Raw/constant buffer handle when `records_copy()` and `records_carry_ranges()`
++    /// are both enabled: for records inside `heap_copy` (`within < bytes`, 99.99%+
++    /// of draws), reads the pre-decoded `[base, len, chunk, RECORD_RESOLVED_BUF_TAG]`
++    /// directly in one 16-byte SMEM load at `copied + 16`; for records outside
++    /// `heap_copy` (`aside`, `uav_aside`, or `VICTORY_RECORDS_COPY=0`), falls back
++    /// to `decode_carried_words` + `address_view_parts` on title memory.
++    fn record_buffer_handle(&mut self, locator: V, nonuniform: bool, access: u32) -> V {
++        use super::shader::{RECORD_RANGE_AT, RECORD_RESOLVED_BUF_TAG, RECORDS_CHUNKS};
++        let c = self.cur;
++        let key = (c, locator);
++        let [base, len, chunk] = if let Some(&parts) = self.record_buf_parts.get(&key) {
++            parts
++        } else {
++            #[cfg(test)]
++            {
++                self.record_ranges_carried += 1;
++            }
++            // Emit entry-block handles & copy-row load BEFORE fast_start so
++            // they dominate both shortcut arms even when `c == self.s.entry`.
++            let records_h = self.records_handle();
++            let [from, bytes, to, _] = self.records_copy_row();
++            let within = self.s.m.bin(c, Bin::Sub, locator, from);
++            let held = self.s.m.cmp(c, pred::IULT, within, bytes);
++
++            let fast_start = self.s.m.block_len(c);
++            // Fast path (`held == true`): 1 SMEM load at `copied + 16`.
++            let copied = self.s.m.bin(c, Bin::Add, within, to);
++            let whole = self.s.m.i32(!31);
++            let copied = self.s.m.bin(c, Bin::And, copied, whole);
++            let k16 = self.s.m.i32(RECORD_RANGE_AT);
++            let at16 = self.s.m.bin(c, Bin::Add, copied, k16);
++            let [f_base, f_len_raw, f_chunk_raw, f_tag] = self.raw_words(records_h, at16);
++            let expected = self.s.m.i32(RECORD_RESOLVED_BUF_TAG);
++            let ok = self.s.m.cmp(c, pred::EQ, f_tag, expected);
++            let zero = self.s.m.i32(0);
++            let f_len = self.s.m.select(c, ok, f_len_raw, zero);
++            let f_chunk = self.s.m.select(c, ok, f_chunk_raw, zero);
++            let last = self.s.m.i32(RECORDS_CHUNKS - 1);
++            let i32t = self.s.t.i32;
++            let f_chunk = self
++                .s
++                .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[f_chunk, last]);
++            self.s.m.tag(f_chunk, Tag::Clamp);
++            let fast_end = self.s.m.block_len(c);
++
++            // Slow path (`held == false`): direct load from `locator` outside `heap_copy`.
++            let raw_at = self.s.m.bin(c, Bin::And, locator, whole);
++            let raw_at16 = self.s.m.bin(c, Bin::Add, raw_at, k16);
++            let head = self.raw_words(records_h, raw_at);
++            let tail = self.raw_words(records_h, raw_at16);
++            let [lo, hi, s_len] = self.decode_carried_words(head, tail);
++            let (s_chunk, s_base) = self.address_view_parts(lo, hi);
++            let slow_end = self.s.m.block_len(c);
++
++            let base = self.s.m.select(c, held, f_base, s_base);
++            let len = self.s.m.select(c, held, f_len, s_len);
++            let chunk = self.s.m.select(c, held, f_chunk, s_chunk);
++            self.s
++                .m
++                .add_shortcut(c, fast_start, fast_end, slow_end, 3, held);
++            let parts = [base, len, chunk];
++            self.record_buf_parts.insert(key, parts);
++            parts
++        };
++        let written = access & 0x1000 != 0;
++        let first = self
++            .s
++            .m
++            .i32(super::shader::records() + if written { RECORDS_CHUNKS } else { 0 });
++        let slot = self.s.m.bin(c, Bin::Add, chunk, first);
++        let h = self
++            .s
++            .heap_handle_at(c, slot, false, nonuniform, (11 | access, 0), true);
++        self.based.insert(h, (base, Some(len)));
++        h
++    }
++
+     fn records_places_handle(&mut self) -> V {
+         match self.records_places {
+             Some(h) => h,
+@@ -12989,27 +13082,53 @@ impl<'a> Lower<'a> {
+         }
+     }
+ 
+-    /// The heap slot the host gave the view of the record at `locator`: the
+-    /// one the table of the views' slots holds for its key at one of the
+-    /// key's two places. With `carried`, the places are read from the record
+-    /// ([`super::shader::records_carry_places`]), else hashed from the key.
++    /// The heap slot the host gave the view of the record at `locator`: when
++    /// `records_copy()` is on and `word3` carries `RECORD_RESOLVED_SLOT` (set
++    /// in `heap_copy` by `records::round` once `slot` is refcounted and mirrored),
++    /// takes `word3 & RECORD_SLOTS` directly and skips `carried_places` + both
++    /// `PLACES` table loads; otherwise falls back to the two `PLACES` slots.
+     fn record_slot(&mut self, locator: V, carried: bool) -> V {
+-        use super::shader::{RECORD_PLACE_MIX, RECORD_PLACE_SHIFT, RECORD_SLOTS, RECORD_TAG};
++        use super::shader::{
++            RECORD_PLACE_MIX, RECORD_PLACE_SHIFT, RECORD_RESOLVED_SLOT, RECORD_SLOTS, RECORD_TAG,
++        };
+         let key = (self.cur, locator);
+         if let Some(&slot) = self.record_slots.get(&key) {
+             return slot;
+         }
+-        let [tag, first, second, _] = self.record_load(locator);
++        let [tag, first, second, word3] = self.record_load(locator);
++        // Emit entry-block handles & record address BEFORE any shortcut start
++        // so they dominate both arms even when `self.cur == self.s.entry`.
++        let records_h = self.records_handle();
+         let places = self.records_places_handle();
++        let at_copy = carried.then(|| self.record_at(locator));
+         let c = self.cur;
+         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+         let zero = k(self, 0);
+-        let ats = if carried {
++        let slots = k(self, RECORD_SLOTS);
++        let expected = k(self, RECORD_TAG);
++        let tagged = self.s.m.cmp(c, pred::EQ, tag, expected);
++
++        let shortcut = if super::shader::records_copy() {
++            let fast_raw = self.s.m.bin(c, Bin::And, word3, slots);
++            let fast_slot = self.s.m.select(c, tagged, fast_raw, zero);
++            let resolved_bit = k(self, RECORD_RESOLVED_SLOT);
++            let has_resolved = self.s.m.bin(c, Bin::And, word3, resolved_bit);
++            let resolved = self.s.m.cmp(c, pred::NE, has_resolved, zero);
++            let yes = self.s.m.bool(true);
++            let not_tagged = self.s.m.bin(c, Bin::Xor, tagged, yes);
++            let skip_places = self.s.m.bin(c, Bin::Or, resolved, not_tagged);
++            let slow_start = self.s.m.block_len(c);
++            Some((skip_places, fast_slot, slow_start))
++        } else {
++            None
++        };
++
++        let ats = if let Some(from) = at_copy {
+             #[cfg(test)]
+             {
+                 self.record_places_carried += 1;
+             }
+-            self.carried_places(locator)
++            self.carried_places_at(records_h, from)
+         } else {
+             #[cfg(test)]
+             {
+@@ -13050,24 +13169,28 @@ impl<'a> Lower<'a> {
+             let found = self.s.m.select(c, same, found, zero);
+             slot = self.s.m.bin(c, Bin::Or, slot, found);
+         }
+-        let slots = k(self, RECORD_SLOTS);
+-        let slot = self.s.m.bin(c, Bin::And, slot, slots);
+-        let expected = k(self, RECORD_TAG);
+-        let valid = self.s.m.cmp(c, pred::EQ, tag, expected);
+-        let slot = self.s.m.select(c, valid, slot, zero);
++        let slow_slot = self.s.m.bin(c, Bin::And, slot, slots);
++        let slot = if let Some((skip_places, fast_slot, slow_start)) = shortcut {
++            let slow_end = self.s.m.block_len(c);
++            let slot = self.s.m.select(c, skip_places, fast_slot, slow_slot);
++            self.s
++                .m
++                .add_shortcut(c, slow_start, slow_start, slow_end, 1, skip_places);
++            slot
++        } else {
++            self.s.m.select(c, tagged, slow_slot, zero)
++        };
+         self.record_slots.insert(key, slot);
+         slot
+     }
+ 
+-    /// The byte offsets of the two places of the key of the record at
+-    /// `locator` in the table of the views' slots, as the host wrote them
+-    /// into the record ([`super::shader::record_place_offsets`] at
++    /// The byte offsets of the two places of the key of the record at `from`
++    /// in the table of the views' slots, as the host wrote them into the record
++    /// ([`super::shader::record_place_offsets`] at
+     /// [`super::shader::RECORD_PLACES_AT`]), kept inside the table on
+     /// 16 bytes (a record no host wrote finds no slot there).
+-    fn carried_places(&mut self, locator: V) -> [V; 2] {
++    fn carried_places_at(&mut self, h: V, from: V) -> [V; 2] {
+         use super::shader::{RECORD_PLACES, RECORD_PLACES_AT};
+-        let h = self.records_handle();
+-        let from = self.record_at(locator);
+         let c = self.cur;
+         let k = self.s.m.i32(RECORD_PLACES_AT);
+         let at = self.s.m.bin(c, Bin::Add, from, k);
+@@ -13098,6 +13221,9 @@ impl<'a> Lower<'a> {
+     fn record_handle(&mut self, locator: V, nonuniform: bool, props: (u32, u32)) -> Result<V, Why> {
+         match props.0 & 0xFF {
+             11 if super::shader::records_carry_ranges() => {
++                if super::shader::records_copy() {
++                    return Ok(self.record_buffer_handle(locator, nonuniform, props.0 & 0xF000));
++                }
+                 let [lo, hi, len] = self.record_carried(locator);
+                 Ok(self.address_handle(lo, hi, Some(len), nonuniform, props.0 & 0xF000))
+             }
+@@ -13140,7 +13266,7 @@ impl<'a> Lower<'a> {
+         h
+     }
+ 
+-    fn address_view(&mut self, lo: V, hi: V, nonuniform: bool, access: u32) -> (V, V) {
++    fn address_view_parts(&mut self, lo: V, hi: V) -> (V, V) {
+         use super::shader::{RECORDS_CHUNKS, RECORDS_SPACE};
+         let c = self.cur;
+         let i32t = self.s.t.i32;
+@@ -13160,6 +13286,15 @@ impl<'a> Lower<'a> {
+             .s
+             .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[chunk, last]);
+         self.s.m.tag(chunk, Tag::Clamp);
++        let within = self.s.m.i32(0x7FFF_FFFF);
++        let base = self.s.m.bin(c, Bin::And, t, within);
++        (chunk, base)
++    }
++
++    fn address_view(&mut self, lo: V, hi: V, nonuniform: bool, access: u32) -> (V, V) {
++        use super::shader::RECORDS_CHUNKS;
++        let c = self.cur;
++        let (chunk, base) = self.address_view_parts(lo, hi);
+         let written = access & 0x1000 != 0;
+         let first = self
+             .s
+@@ -13169,8 +13304,6 @@ impl<'a> Lower<'a> {
+         let h = self
+             .s
+             .heap_handle_at(c, slot, false, nonuniform, (11 | access, 0), true);
+-        let within = self.s.m.i32(0x7FFF_FFFF);
+-        let base = self.s.m.bin(c, Bin::And, t, within);
+         (h, base)
+     }
+ 
+@@ -18306,6 +18439,12 @@ impl<'a> Lower<'a> {
+             let Some(Operand::Vector { reg, .. }) = *data else {
+                 return Err("a buffer result");
+             };
++            if raw.is_some() && count > 1 && Self::wide_loads() {
++                for (k, x) in self.raw_dwords(h, byte, count).into_iter().enumerate() {
++                    self.write(inst, Reg::V(reg + k as u8), x, guard);
++                }
++                return Ok(());
++            }
+             for k in 0..count {
+                 let four = self.s.m.i32(4 * k);
+                 let a = self.s.m.bin(c, Bin::Add, byte, four);
+diff --git a/crates/victory-shader/src/emit/mod.rs b/crates/victory-shader/src/emit/mod.rs
+index d592e0f..8ed507b 100644
+--- a/crates/victory-shader/src/emit/mod.rs
++++ b/crates/victory-shader/src/emit/mod.rs
+@@ -143,17 +143,18 @@ pub use rect::rect_list_gs;
+ pub use sampler::StaticSampler;
+ pub use shader::{
+     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, RECORD_PLACES, RECORD_PLACES_AT,
+-    RECORD_RANGE_AT, RECORD_RANGE_HIGH, RECORD_RANGE_MARK, RECORD_SLOTS, RECORD_TAG,
+-    RECORD_TWINS, RECORDS_CHUNKS, RECORDS_COPY_ROW, RECORDS_ENTRIES, RECORDS_REVISION,
+-    RECORDS_SHAPES, RECORDS_SPACE,
++    RECORD_RANGE_AT, RECORD_RANGE_HIGH, RECORD_RANGE_MARK, RECORD_RESOLVED_BUF_TAG,
++    RECORD_RESOLVED_SLOT, RECORD_SLOTS, RECORD_TAG, RECORD_TWINS, RECORDS_CHUNKS,
++    RECORDS_COPY_ROW, RECORDS_ENTRIES, RECORDS_REVISION, RECORDS_SHAPES, RECORDS_SPACE,
+     ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_BYTES,
+     SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE,
+     USER_MEMORY_CARD, USER_QUAD_MASK, USER_RECORDS,
+     USER_ROOT_ADDRESS, USER_SAMPLER_HEAP_START, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+     USER_VIEW_HEAP_START, VIEW_ADDRESSES, VIEW_INTEGER, VIEW_RAW_HALF, VIEW_SIGNED,
+-    VIEW_STRIDE_BITS, raw_views, record_place_offsets, record_places, record_twins, records,
+-    record_range_words, records_carry_places, records_carry_ranges, records_copy, set_raw_views,
+-    set_record_twins, set_records, set_records_copy, set_view_heap_limit, view_heap_limit,
++    VIEW_STRIDE_BITS, predecode_buffer_record, raw_views, record_place_offsets, record_places,
++    record_twins, records, record_range_words, records_carry_places, records_carry_ranges,
++    records_copy, set_raw_views, set_record_twins, set_records, set_records_copy,
++    set_view_heap_limit, view_heap_limit,
+ };
+ 
+ /// The loop limit without an override: 2^20.
+@@ -1400,8 +1401,8 @@ mod tests {
+         let (all, usual) = (super::bitcode::opt::ALL, super::bitcode::opt::DEFAULT);
+         assert_eq!(
+             usual,
+-            63 | super::bitcode::opt::FIXED,
+-            "the default passes include FIXED and omit WIDE and DOM_LOADS"
++            63 | super::bitcode::opt::WIDE | super::bitcode::opt::FIXED,
++            "the default passes include WIDE and FIXED and omit DOM_LOADS"
+         );
+         assert_eq!(parse_shader_opt(None), usual);
+         assert_eq!(parse_shader_opt(Some("0")), 0);
+@@ -1409,7 +1410,7 @@ mod tests {
+         assert_eq!(parse_shader_opt(Some("0x1")), 1);
+         assert_eq!(parse_shader_opt(Some("127")), 127);
+         assert_eq!(
+-            parse_shader_opt(Some("447")),
++            parse_shader_opt(Some("511")),
+             usual | super::bitcode::opt::DOM_LOADS
+         );
+         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
+@@ -4134,4 +4135,60 @@ mod barycentric_tests {
+         assert!(!super::container::signature(&zw, false).is_empty());
+         assert!(!super::container::signature(&xw, false).is_empty());
+     }
++
++    #[test]
++    fn predecode_buffer_record_matches_carried_and_cbv_address_math() {
++        use super::{
++            RECORD_RESOLVED_BUF_TAG, RECORD_TAG, RECORDS_CHUNKS, RECORDS_SPACE,
++            predecode_buffer_record, record_range_words,
++        };
++
++        // Carried range in chunk 5 with low offset past 2 GiB boundary.
++        let addr = u64::from(RECORDS_SPACE) + (5u64 << 31) + 0xABC0;
++        let (tail, high) = record_range_words(11, 22, addr, 8192);
++        let words = [RECORD_TAG, 11, 22, high, tail[0], tail[1], tail[2], tail[3]];
++        assert_eq!(
++            predecode_buffer_record(&words),
++            Some([0xABC0, 8192, 5, RECORD_RESOLVED_BUF_TAG])
++        );
++
++        // Mismatched key in words 6..7 returns None.
++        let mut torn = words;
++        torn[6] = 12;
++        assert_eq!(predecode_buffer_record(&torn), None);
++
++        // Untagged returns None.
++        let mut bad_tag = words;
++        bad_tag[0] = 0;
++        assert_eq!(predecode_buffer_record(&bad_tag), None);
++
++        // CBV plain (< 16 KiB) with underflow borrow (lo < RECORDS_SPACE, hi = 1 -> chunk 1).
++        let cbv_addr: u64 = (1u64 << 32) + 0x100;
++        let second = (1u32 << 30) | (512u32 << 15) | ((cbv_addr >> 32) as u32 & 0x7FFF);
++        let cbv = [RECORD_TAG, cbv_addr as u32, second, 0, 0, 0, 0, 0];
++        let expected_t = (cbv_addr as u32).wrapping_sub(RECORDS_SPACE);
++        assert_eq!(
++            predecode_buffer_record(&cbv),
++            Some([
++                expected_t & 0x7FFF_FFFF,
++                512,
++                1,
++                RECORD_RESOLVED_BUF_TAG
++            ])
++        );
++
++        // CBV wide (>= 16 KiB) and chunk clamp when lo < RECORDS_SPACE and hi == 0.
++        let second_wide = (1u32 << 30) | ((0x4000 | 200u32) << 15);
++        let cbv_under = [RECORD_TAG, 0x100, second_wide, 0, 0, 0, 0, 0];
++        let expected_t_under = 0x100u32.wrapping_sub(RECORDS_SPACE);
++        assert_eq!(
++            predecode_buffer_record(&cbv_under),
++            Some([
++                expected_t_under & 0x7FFF_FFFF,
++                200 << 8,
++                RECORDS_CHUNKS - 1,
++                RECORD_RESOLVED_BUF_TAG
++            ])
++        );
++    }
+ }
+diff --git a/crates/victory-shader/src/emit/shader.rs b/crates/victory-shader/src/emit/shader.rs
+index b37dfec..89dfba9 100644
+--- a/crates/victory-shader/src/emit/shader.rs
++++ b/crates/victory-shader/src/emit/shader.rs
+@@ -128,11 +128,55 @@ pub const RECORDS_SPACE: u32 = 0x40_0000;
+ pub const RECORDS_CHUNKS: u32 = 64;
+ pub const RECORD_TAG: u32 = u32::from_le_bytes(*b"vVIE");
+ pub const RECORD_SLOTS: u32 = (1 << 20) - 1;
++/// Set only in the host's GPU copy of the title view heap (`heap_copy`, word 3)
++/// once `records::round` holds a refcounted, mirrored canonical host descriptor
++/// slot in `word3 & RECORD_SLOTS`. Never set in title memory; cleared on all
++/// non-resolved slots in `heap_copy`.
++pub const RECORD_RESOLVED_SLOT: u32 = 1 << 29;
++/// Written into word 7 of a pre-decoded buffer slot in `heap_copy` alongside
++/// `[base, len, chunk]` in words 4..6 (`predecode_buffer_record`). Cleared to 0
++/// on non-buffer slots in `heap_copy` while keeping `words 4..5` (`carried_places`).
++pub const RECORD_RESOLVED_BUF_TAG: u32 = u32::from_le_bytes(*b"vBUF");
+ pub const RECORDS_ENTRIES: u32 = 1 << 20;
+ pub const RECORDS_SHAPES: u32 = 1 << 22;
+ pub const RECORDS_REVISION: u32 = 10;
+ pub const RECORD_TWINS: u32 = 1 << 21;
+ pub const RECORD_PLACES: u32 = 1 << 22;
++
++/// Pre-decodes a 32-byte view record `[words[0..8]]` into the `heap_copy` raw
++/// buffer tail `[base, len, chunk, RECORD_RESOLVED_BUF_TAG]`, matching
++/// `Lower::record_carried` + `Lower::address_view` bit-for-bit. Returns `None`
++/// for non-buffer, untagged, or torn/unowned records (in which case `heap_copy`
++/// clears words 6..7 to 0 while keeping `carried_places` in words 4..5).
++pub fn predecode_buffer_record(words: &[u32; 8]) -> Option<[u32; 4]> {
++    let [tag, first, second, word, start, carried_len, held_first, held_second] = *words;
++    if tag != RECORD_TAG {
++        return None;
++    }
++    let kind = second >> 30;
++    let constant = kind == 1;
++    let (lo, hi, len) = if constant {
++        let code = (second >> 15) & 0x7FFF;
++        let len = if code < 0x4000 {
++            code
++        } else {
++            (code & 0x3FFF) << 8
++        };
++        (first, second, len)
++    } else {
++        let own = held_first == first && (held_second ^ RECORD_RANGE_MARK) == second;
++        if !own {
++            return None;
++        }
++        (start, word >> RECORD_RANGE_HIGH, carried_len)
++    };
++    let t = lo.wrapping_sub(RECORDS_SPACE);
++    let borrow = u32::from(lo < RECORDS_SPACE);
++    let hi_adj = (hi & 0xFF).wrapping_sub(borrow);
++    let chunk = ((hi_adj << 1) | (t >> 31)).min(RECORDS_CHUNKS - 1);
++    let base = t & 0x7FFF_FFFF;
++    Some([base, len, chunk, RECORD_RESOLVED_BUF_TAG])
++}
+ /// The row of the records' table after its entries and shapes: where the
+ /// host keeps a copy of the title's view heap on the card ([`records_copy`]).
+ /// Words: the heap's first byte as a record locator (title address less
+diff --git a/crates/victory-shader/src/fork.rs b/crates/victory-shader/src/fork.rs
+index 387b544..5be27e3 100644
+--- a/crates/victory-shader/src/fork.rs
++++ b/crates/victory-shader/src/fork.rs
+@@ -44,4 +44,8 @@
+ //! descriptor, `box32` 2-node tail bounds check, `[+Inf, 0, 0, 0]` hardware
+ //! triangle-miss normalization (`card_result`), pre-encoded biased BVH64 base
+ //! (`bvh64_base_words`), pointer-unit `card_pointer`, and absolute `card_contains`.
+-pub const FORK_TRANSLATOR_REVISION: u32 = 5;
++//! 6: Stage 3 SALU/SMEM wave: enable `WIDE` (bit 64) by default (+ vector CBV
++//! `raw_dwords`), pre-resolved texture/typed-buffer slot fast path in `record_slot`
++//! (`RECORD_RESOLVED_SLOT`), and pre-decoded raw/constant buffer fast path in
++//! `heap_copy` (`RECORD_RESOLVED_BUF_TAG`).
++pub const FORK_TRANSLATOR_REVISION: u32 = 6;

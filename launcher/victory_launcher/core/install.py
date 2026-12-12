@@ -27,6 +27,16 @@ def clone_command(parent: Path, name: str = DEFAULT_CHECKOUT_NAME, url: str = CL
     """`git clone <url> <parent>/<name>`, run from `parent`."""
     if not name or "/" in name or name in (".", ".."):
         raise ValueError(f"Invalid folder name: {name!r}")
+    try:
+        resolved = (parent / name).resolve()
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"Cannot resolve installation path: {exc}") from exc
+    for ancestor in resolved.parents:
+        if (ancestor / ".victory-root").is_file():
+            raise ValueError(
+                f"Installation is inside another VIctory checkout ({ancestor}). "
+                "Choose a folder beside it, not inside it."
+            )
     return HostCommand(argv=("git", "clone", "--progress", url, str(parent / name)), cwd=parent)
 
 
@@ -79,7 +89,7 @@ PROGRAM_PACKAGES: Mapping[str, Mapping[str, Sequence[str]]] = {
     "apt": {
         "rustup": ["rustup"], "cargo": ["rustup"], "git": ["git"], "curl": ["curl"], "unzip": ["unzip"],
         "tar": ["tar"], "xz": ["xz-utils"], "python3": ["python3", "python3-venv"], "pkg-config": ["pkg-config"],
-        "ninja": ["ninja-build"], "glslangValidator": ["glslang-tools"], "clang-cl": ["clang"], "lld-link": ["lld"],
+        "ninja": ["ninja-build"], "glslangValidator": ["glslang-tools"], "clang-cl": ["clang", "clang-tools"], "lld-link": ["lld"],
         "llvm-lib": ["llvm"], "x86_64-w64-mingw32-gcc": ["gcc-mingw-w64-x86-64"],
         "x86_64-w64-mingw32-g++": ["g++-mingw-w64-x86-64"], "x86_64-w64-mingw32-strip": ["binutils-mingw-w64-x86-64"],
         "widl": ["wine64-tools"], "make": ["make"], "flex": ["flex"], "bison": ["bison"],
@@ -100,7 +110,9 @@ PROGRAM_PACKAGES: Mapping[str, Mapping[str, Sequence[str]]] = {
 MESA_DEV_PACKAGES: Mapping[str, Sequence[str]] = {
     "dnf": ["libdrm-devel", "libxcb-devel", "libX11-devel", "libXrandr-devel", "libxshmfence-devel",
             "wayland-devel", "wayland-protocols-devel"],
-    "apt": ["libdrm-dev", "libxcb1-dev", "libx11-dev", "libx11-xcb-dev", "libxrandr-dev", "libxshmfence-dev",
+    "apt": ["libdrm-dev", "libxcb1-dev", "libxcb-randr0-dev", "libxcb-dri3-dev", "libxcb-present-dev",
+            "libxcb-shm0-dev", "libxcb-sync-dev", "libxcb-xfixes0-dev", "libx11-dev", "libx11-xcb-dev",
+            "libxrandr-dev", "libxshmfence-dev",
             "libwayland-dev", "wayland-protocols"],
     "pacman": ["libdrm", "libxcb", "libx11", "libxrandr", "libxshmfence", "wayland", "wayland-protocols"],
 }
@@ -140,6 +152,23 @@ def parse_install_first(lines: Iterable[str]) -> tuple[list[str], list[str]]:
             if (not is_pc or _PC_MODULE_RE.match(tok)) and tok not in target:
                 target.append(tok)
     return programs, modules
+
+
+_OUTDATED_MODULE_RE = re.compile(
+    r"^\s*([a-z0-9_+\-]+)\s+(>=|<=|=|>|<)\s+([^\s()]+)"
+    r"\s+\(installed: ([^\s();]+); does not satisfy requirement\)\s*$"
+)
+
+
+def parse_outdated_modules(lines: Iterable[str], modules: Sequence[str]) -> dict[str, str]:
+    """Version details from setup.sh, restricted to the reported pkg-config modules."""
+    wanted = set(modules)
+    outdated: dict[str, str] = {}
+    for line in lines:
+        match = _OUTDATED_MODULE_RE.fullmatch(line)
+        if match and match[1] in wanted:
+            outdated[match[1]] = f"installed {match[4]}; requires {match[2]} {match[3]}"
+    return outdated
 
 
 def packages_for(manager: str, programs: Sequence[str], modules: Sequence[str]) -> tuple[list[str], list[str]]:

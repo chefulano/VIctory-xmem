@@ -36,14 +36,35 @@ Launch from your desktop application menu as **Xmemlauncher**, or from a termina
 flatpak run --user io.github.tim_van_oudheusden.Xmemlauncher
 ```
 
+### Instant Play (`--play`)
+
+To boot straight into the game without opening the launcher window (for terminal shortcuts, desktop quick actions, or Steam Non-Steam Game launch options), pass `--play` (or `-p`):
+
+```sh
+flatpak run --user io.github.tim_van_oudheusden.Xmemlauncher --play
+```
+
+This bypasses GTK startup completely and runs `./run.sh play` on the host using your saved repository path, Gamescope wrapper settings, and Nix shell from `~/.config/xmemlauncher/launcher.json`. Right-clicking **Xmemlauncher** in your desktop app grid/dock also offers **Play VIctory Immediately**.
+
+Optional companion flags with `--play`:
+
+- `--run-stale` — start the existing `victory.exe` even if it predates `HEAD` (`RUN_STALE=1`).
+- `--no-gamescope` — bypass saved Gamescope settings for this launch (useful inside Steam Gaming Mode).
+- `--repo /path/to/VIctory-xmem` — use a specific checkout instead of the saved path.
+- `--dry-run` — print the resolved host command and exit without launching.
+- Trailing `KEY=VALUE` arguments (for example `MUTE=1` or `CONSOLE=series-s`) are forwarded straight to `./run.sh play`.
+
 ## Features
 
-1. **Play, Stop & Live Logs (`Play & Status`)**
-   - Starts the game with `./run.sh play` (with an optional **Run Stale Build** fallback if `victory.exe` predates `HEAD`).
+1. **Play, Stop, Branch Switching, Version Rollback & Setup Checks (`Play & Status`)**
+   - Starts the game with `./run.sh play` (with an optional **Run Stale Build** fallback if only `victory.exe` predates `HEAD` and drivers match).
    - Stops running sessions cleanly via `systemctl --user stop um-*.scope` with child termination fallback.
+   - **Release Branch Switcher (`Release Branch`)**: switch directly from the home screen between `Main (Stable)`, `Test` (GitHub `test` branch), and future channels such as `Unstable` (detected automatically from `origin` once published on GitHub). Fetches safely, handles `--single-branch` clones, fast-forwards without clobbering local commits or `run.conf`, and automatically re-runs setup freshness checks afterwards.
+   - **Repeatable Version Rollback (`Revert 1 Commit`)**: steps back one commit at a time (`git checkout --detach HEAD~1`) without modifying your branch, `run.conf`, saves, or caches; previews affected setup/build steps before confirming, remembers your origin branch so **Return to `<branch>`** (or **Return & Pull**) brings you right back, and refuses dirty tracked edits.
+   - **Automatic Setup & Readiness Check** right on the home screen (on startup, after Refresh, Pull, Revert, or Return): verifies `GAME=`, Windows SDK & core DLLs (`d3dcompiler_47.dll` SHA-256), patched Mesa RADV (`patches/mesa.patch`, Mesa ref, `RADV_BUILD_ID` vs build options), vkd3d-proton (`patches/vkd3d.patch`, prefix DLL sync), AMD FSR 4 & Frame Generation DLL hashes, `victory.exe` freshness (`victory.source`), shader translator revisions, and GPU pipeline cache keys — with one-click **Run Needed Steps** and per-step buttons directly on the home screen.
    - Detects sessions started outside Xmemlauncher (polling `um-*.scope`), provides a one-click **Open Folder** shortcut to the saves & profile directory (`local/data/7952987A/saves/...`), and streams live output or tails `local/run/last.log`.
 2. **Prepare & Build Workflow (`Prepare & Build`)**
-   - Checks every prerequisite: `GAME=` dump folder, `deps/` drivers & prefix, `deps/fsr4/` DLLs, `victory.exe` freshness (`victory.source` vs `HEAD`), shader translations, and warmed pipelines.
+   - Shares the same granular setup freshness checks, highlights out-of-date individual components (`mesa`, `vkd3d`, `dlls`, `prefix`) with live status pills, and runs only the minimal missing or out-of-date steps in dependency order.
    - Runs `./setup.sh`, `./setup.sh fsr4`, `./build.sh build`, `./run.sh shaders`, and `./run.sh warm` individually or in sequence with live progress output.
    - Supports running `./setup.sh` and `./build.sh` natively on the host or inside a selected `distrobox` container (for immutable distributions such as Bazzite, Silverblue, and SteamOS).
 3. **Plain-English Settings Editor (`Game Settings`)**
@@ -53,13 +74,13 @@ flatpak run --user io.github.tim_van_oudheusden.Xmemlauncher
    - Preserves all comments, blank lines, ordering, custom values, and unknown variables verbatim; never touches `run.conf` until you explicitly click **Save to run.conf**.
 4. **Shader & Pipeline Cache Status + Safe Pruning (`Shader & Pipeline Cache`)**
    - Shows binary build freshness, translated shader counts, `known-shaders.bin` / `known-pipelines.bin` / `native-id.bin` status, and every `native-*` pipeline cache directory with `.pso` count and disk usage.
-   - Always marks and protects the active pipeline cache folder from deletion, refuses pruning while the game or warming is active, and shows an explicit confirmation listing exact folders and GiB to be freed.
+   - Always marks and protects the active pipeline cache folder (as well as the companion standard/HWRT cache for your current checkout) from deletion, refuses pruning while the game or warming is active, and shows an explicit confirmation listing exact folders and GiB to be freed.
 5. **Hardware Detection & Strictly Opt-In Tuning (`Hardware & Tuning`)**
    - Detects GPU model/architecture (AMD RDNA 2 / RDNA 3 / RDNA 4, NVIDIA, Intel), VRAM size, Resizable BAR status, CPU model/cores (including Ryzen X3D and 5800X3D detection), total system RAM, and display resolution.
    - Offers side-by-side hardware-tailored recommendations with plain-English explanations and explicit **Apply Selected** or **Decline & Keep Current** buttons (declining persists per hardware profile so it never nags or overrides your settings).
-6. **Non-Destructive Update Checker (Startup + Hourly)**
-   - Checks at startup and automatically once every hour (plus a manual **Check Now** button) using read-only `git ls-remote` against your remote tracking branch.
-   - Never mutates your working tree or `run.conf`. When behind, offers an optional clean fast-forward pull (`git pull --ff-only`).
+6. **Non-Destructive Update Checker (Startup, Post-Play & Pre-Report)**
+   - Checks at startup, right after a game or build session ends, and before creating a diagnostic report (plus a manual **Check Now** button) using read-only `git ls-remote` against your remote tracking branch — with no periodic background polling while playing.
+   - Never mutates your working tree or `run.conf`. When behind, offers an optional clean fast-forward pull (`git pull --ff-only`) — including a **Pull Update First** option right inside the diagnostic report dialog if your checkout is behind upstream.
 
 7. **Gamescope (`Gamescope`)**
    - Wraps `./run.sh play` as `gamescope <options> -- bash run.sh play` when switched on. Every gamescope option is a dropdown or switch (window mode, output and game resolution, refresh rate, upscaling filter and sharpness, scaling mode, HDR, adaptive sync, tearing, MangoHud, cursor grab, backend), with presets, an extra-arguments field and a live command preview. Stored in `launcher.json` under `gamescope`; shader translation and warming never use it.
@@ -87,3 +108,7 @@ All core logic lives in `launcher/victory_launcher/core/` with zero GTK dependen
 ```sh
 PYTHONPATH=launcher python3 -m unittest discover -s launcher/tests -v
 ```
+
+### Using an existing Nix shell
+
+In **Prepare → Build Environment → Nix shell file**, enter the path to your own trusted `shell.nix` (absolute or relative to the selected checkout), then apply the entry. The launcher runs Setup, Build, Shaders, Warm and Play using `nix-shell <file> --run ...` on the host. This takes precedence over Distrobox; clear the entry to restore the previous environment. Nix must already be installed and accessible to the host launcher. The launcher does not install Nix or change your Nix expression. If Setup reports missing programs, add them to the selected expression rather than installing host packages. Hardware discovery and Git/update operations remain host-side. Shell hooks are executed only when you explicitly choose an expression and start a task; use a trusted expression.

@@ -193,8 +193,10 @@ download_release_bundle() {
 
 # Version of an installed Xmemlauncher ("" when none), e.g. `installed_version --user stable`.
 installed_version() {
-  local scope="$1" branch="$2"
-  flatpak info "$scope" "${APP_ID}//${branch}" 2>/dev/null | awk -F': *' '/^ *Version:/{print $2; exit}'
+  local scope="$1" branch="$2" info
+  # An absent ref is normal on a fresh install, including with pipefail.
+  info="$(flatpak info "$scope" "${APP_ID}//${branch}" 2>/dev/null)" || return 0
+  awk -F': *' '/^ *Version:/{print $2; exit}' <<< "$info"
 }
 
 # Version declared in this checkout's launcher/victory_launcher/config.py ("" if absent).

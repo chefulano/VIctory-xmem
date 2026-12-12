@@ -168,20 +168,26 @@ class CachePage(Gtk.Box):
             self._folder_rows.append(empty_row)
         else:
             for folder in report.pipeline_folders:
-                row = make_action_row(
-                    folder.name,
-                    (
-                        f"{format_bytes(folder.size_bytes)} · {folder.pso_count:,} PSOs · "
-                        f"Modified {folder.last_modified_iso}"
-                    ),
+                subtitle = (
+                    f"{format_bytes(folder.size_bytes)} · {folder.pso_count:,} PSOs · "
+                    f"Modified {folder.last_modified_iso}"
                 )
+                if folder.is_protected and folder.protected_reason:
+                    subtitle = f"{subtitle} · {folder.protected_reason}"
+                row = make_action_row(folder.name, subtitle)
                 row.set_subtitle_selectable(True)
-                badge = Gtk.Label(
-                    label="Active · Protected" if folder.is_active else "Old Cache",
-                    valign=Gtk.Align.CENTER,
-                )
+                if folder.is_active:
+                    badge_label = "Active · Protected"
+                    badge_cls = "pill-ok"
+                elif folder.is_protected:
+                    badge_label = "Protected"
+                    badge_cls = "pill-ok"
+                else:
+                    badge_label = "Old Cache"
+                    badge_cls = "pill-warning"
+                badge = Gtk.Label(label=badge_label, valign=Gtk.Align.CENTER)
                 badge.add_css_class("status-pill")
-                badge.add_css_class("pill-ok" if folder.is_active else "pill-warning")
+                badge.add_css_class(badge_cls)
                 row.add_suffix(badge)
                 self._folders_group.add(row)
                 self._folder_rows.append(row)
@@ -197,7 +203,7 @@ class CachePage(Gtk.Box):
         if not prunable:
             self._prune_btn.set_sensitive(False)
             self._prune_btn.set_label("No Old Caches to Prune")
-            self._prune_btn.set_tooltip_text("Only your active pipeline cache folder is on disk.")
+            self._prune_btn.set_tooltip_text("Only your active and protected pipeline cache folders are on disk.")
         elif self._game_running:
             self._prune_btn.set_sensitive(False)
             self._prune_btn.set_label("Stop Game to Prune")

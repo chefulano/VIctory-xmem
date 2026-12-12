@@ -96,6 +96,7 @@ class SetupPins:
     fsr4_sha256: str = ""
     fsr4_fg_sha256: str = ""
     fsr4_driver_sha256: str = ""
+    xess_sha256: str = ""
 
 
 @dataclass(frozen=True)
@@ -162,6 +163,14 @@ def hdr_enabled_in_conf(doc: RunConfDocument | None) -> bool:
         return False
     hdr_val, _ = doc.effective_value("VICTORY_HDR")
     return hdr_val == "1"
+
+
+def wayland_enabled_in_conf(doc: RunConfDocument | None) -> bool:
+    """Return True when `VICTORY_WAYLAND=1` is active in `run.conf`."""
+    if doc is None:
+        return False
+    wl_val, _ = doc.effective_value("VICTORY_WAYLAND")
+    return (wl_val or "").strip().lower() in ("1", "true", "yes", "on")
 
 
 @dataclass
@@ -586,6 +595,7 @@ def parse_setup_pins(repo: Path) -> SetupPins:
         fsr4_sha256=_tok("FSR4", 1),
         fsr4_fg_sha256=_tok("FSR4_FG", 1),
         fsr4_driver_sha256=_tok("FSR4_DRIVER", 1),
+        xess_sha256=_tok("XESS", 1),
     )
 
 
@@ -960,12 +970,18 @@ class ReadinessReport:
     prefix_reason: str = ""
     fsr4_stale: bool = False
     fsr4_reason: str = ""
+    xess_exists: bool = False
+    xess_requested: bool = False
+    xess_stale: bool = False
+    xess_reason: str = ""
     shaders_stale: bool = False
     shaders_reason: str = ""
     warm_stale: bool = False
     warm_reason: str = ""
     hwrt_enabled: bool = False
     hdr_enabled: bool = False
+    wayland_enabled: bool = False
+    hdr_missing_surface: bool = False
 
     @property
     def can_play(self) -> bool:
@@ -1012,6 +1028,9 @@ class ReadinessReport:
         )
         if fsr4_missing or self.fsr4_stale:
             steps.append("fsr4")
+
+        if (self.xess_requested and not self.xess_exists) or self.xess_stale:
+            steps.append("xess")
 
         if (not self.binary.exists or self.binary.is_stale) and "setup" not in steps:
             steps.append("build")
@@ -1079,6 +1098,46 @@ def locate_victory_binary(repo: Path, expected_source_id: str = "") -> BinarySta
     )
 
 
+_WARM_PROGRESS_RE = re.compile(r"^(\d+)\s+of\s+(\d+),\s*(\d+)\s*s\s*$")
+
+
+def detect_warm_rest_status(repo: Path) -> tuple[bool, str]:
+    """Return `(active, progress_label)` for the post-exit `um-warm-rest.service` unit."""
+    import subprocess
+
+    active = False
+    try:
+        res = subprocess.run(
+            ["systemctl", "--user", "is-active", "--quiet", "um-warm-rest.service"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=1.0,
+            check=False,
+        )
+        active = res.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        active = False
+
+    if not active:
+        return False, ""
+
+    progress = ""
+    rest_log = repo / "local" / "run" / "warm-rest.log"
+    try:
+        if rest_log.is_file():
+            tail = rest_log.read_text(encoding="utf-8", errors="ignore").splitlines()[-15:]
+            for line in reversed(tail):
+                m = _WARM_PROGRESS_RE.match(line.strip())
+                if m:
+                    done, total = int(m.group(1)), int(m.group(2))
+                    if total > 0:
+                        progress = f" ({done:,}/{total:,})"
+                    break
+    except OSError:
+        pass
+    return True, progress
+
+
 def inspect_readiness(
     repo: Path,
     doc: RunConfDocument,
@@ -1093,7 +1152,10 @@ def inspect_readiness(
     stamps = load_cache_stamps(repo)
     hwrt_mode = hwrt_shader_mode(doc)
     hwrt_enabled = bool(hwrt_mode)
-    hdr_enabled = hdr_enabled_in_conf(doc) or gamescope_hdr
+    hdr_in_conf = hdr_enabled_in_conf(doc)
+    wayland_enabled = wayland_enabled_in_conf(doc)
+    hdr_enabled = hdr_in_conf or gamescope_hdr
+    hdr_missing_surface = hdr_in_conf and not wayland_enabled and not gamescope_hdr
     revs = parse_cache_revisions(repo, pins, hwrt_mode=hwrt_mode)
     protected_folders = protected_pipeline_folders_for_checkout(repo, pins=pins, stamps=stamps)
     preferred_folder = preferred_pipeline_folder_for_doc(repo, doc, pins=pins, stamps=stamps)
@@ -1133,10 +1195,19 @@ def inspect_readiness(
     fsr4_upscaler_exists = fsr4_upscaler.is_file()
     fsr4_framegen_exists = fsr4_framegen.is_file()
 
+    xess_dll = deps / "xess" / "libxess.dll"
+    xess_exists = xess_dll.is_file()
+
     fsr_eff, _ = doc.effective_value("VICTORY_FSR")
     fsr_host_eff, _ = doc.effective_value("VICTORY_FSR_HOST")
+    xess_eff, _ = doc.effective_value("VICTORY_XESS")
+    xess_host_eff, _ = doc.effective_value("VICTORY_XESS_HOST")
     fg_eff, _ = doc.effective_value("VICTORY_FIDELITYFX_FRAMEGEN")
-    fsr4_requested = bool(fsr_eff) or fsr_host_eff == "1"
+    xess_requested = (
+        bool(xess_eff and xess_eff.strip().lower() not in ("0", "off"))
+        or xess_host_eff == "1"
+    )
+    fsr4_requested = (not xess_requested) and (bool(fsr_eff) or fsr_host_eff == "1")
     framegen_requested = fg_eff == "1"
 
     binary = locate_victory_binary(repo, expected_source_id=expected_source_id)
@@ -1282,6 +1353,14 @@ def inspect_readiness(
         if bad_fsr4:
             fsr4_stale = True
             fsr4_reason = f"Pinned FSR 4 file(s) changed in setup.sh ({', '.join(bad_fsr4)}) — run ./setup.sh fsr4."
+
+    # --- 6b. Intel XeSS DLL freshness ---
+    xess_stale = False
+    xess_reason = ""
+    if pins.has_setup_sh and xess_exists and pins.xess_sha256:
+        if _file_sha256(xess_dll) != pins.xess_sha256:
+            xess_stale = True
+            xess_reason = "Pinned Intel XeSS library (libxess.dll) changed in setup.sh — run ./setup.sh xess."
 
     # --- 7. Translated shaders staleness ---
     shaders_stale = False
@@ -1485,18 +1564,18 @@ def inspect_readiness(
     # --- Assemble granular checklist items ---
     items: list[ReadinessItem] = []
 
-    # 0. Broken HDR warning (surface prominently when enabled in run.conf or Gamescope)
-    if hdr_enabled:
+    # 0. HDR surface check: VICTORY_HDR=1 needs either Native Wayland or Gamescope --hdr-enabled.
+    if hdr_missing_surface:
         items.append(
             ReadinessItem(
-                step_id="disable_hdr",
-                title="HDR Output (Broken)",
+                step_id="enable_wayland_for_hdr",
+                title="HDR Needs Wayland or Gamescope",
                 status=StepStatus.WARNING,
                 summary=(
-                    "HDR is currently broken — it does not work and prevents the game from booting. "
-                    "Disable HDR before playing."
+                    "VICTORY_HDR=1 is enabled without Native Wayland or Gamescope HDR — XWayland "
+                    "falls back to SDR. Enable Native Wayland (VICTORY_WAYLAND=1) or Gamescope (--hdr-enabled)."
                 ),
-                action_label="Disable HDR",
+                action_label="Enable Native Wayland",
             )
         )
 
@@ -1685,6 +1764,47 @@ def inspect_readiness(
             )
         )
 
+    # 3b. Intel XeSS DLL
+    if xess_stale:
+        items.append(
+            ReadinessItem(
+                step_id="xess",
+                title="Intel XeSS Super Resolution DLL",
+                status=StepStatus.NEEDS_ACTION,
+                summary=xess_reason,
+                action_label="Update XeSS",
+            )
+        )
+    elif xess_exists:
+        items.append(
+            ReadinessItem(
+                step_id="xess",
+                title="Intel XeSS Super Resolution DLL",
+                status=StepStatus.OK,
+                summary="libxess.dll matches setup.sh in deps/xess/.",
+            )
+        )
+    elif xess_requested:
+        items.append(
+            ReadinessItem(
+                step_id="xess",
+                title="Intel XeSS Super Resolution DLL",
+                status=StepStatus.NEEDS_ACTION,
+                summary="Your run.conf enables Intel XeSS, but deps/xess/libxess.dll is missing.",
+                action_label="Install XeSS",
+            )
+        )
+    else:
+        items.append(
+            ReadinessItem(
+                step_id="xess",
+                title="Intel XeSS Super Resolution DLL",
+                status=StepStatus.OPTIONAL,
+                summary="Optional — install if you want Intel XeSS upscaling (works on AMD RDNA 2/3/4 via DP4a).",
+                action_label="Install XeSS",
+            )
+        )
+
     # 4. VIctory binary & victory.source freshness
     if not binary.exists:
         items.append(
@@ -1785,12 +1905,38 @@ def inspect_readiness(
             )
         )
     else:
+        rest_active, rest_progress = detect_warm_rest_status(repo)
+        early_target = cache_report.early_target_count
+        is_fast_start_subset = (
+            rest_active
+            or (
+                early_target > 0
+                and active_folder.pso_count >= early_target
+                and cache_report.known_pipelines_bytes >= 10_000_000
+                and active_folder.pso_count < 80_000
+            )
+        )
+        if rest_active:
+            warm_summary = (
+                f"Ready (fast start) — {active_folder.pso_count:,} pipelines compiled "
+                f"({active_folder.key_hash}) · background tail warming active{rest_progress}."
+            )
+        elif is_fast_start_subset:
+            warm_summary = (
+                f"Ready (fast start) — {active_folder.pso_count:,} early pipelines compiled "
+                f"({active_folder.key_hash}); remaining cold pipelines warm in the background after play."
+            )
+        else:
+            warm_summary = (
+                f"{active_folder.pso_count:,} compiled pipelines ready in active cache "
+                f"({active_folder.key_hash})."
+            )
         items.append(
             ReadinessItem(
                 step_id="warm",
                 title=f"Warmed GPU Pipelines{shader_mode_suffix}",
                 status=StepStatus.OK,
-                summary=f"{active_folder.pso_count:,} compiled pipelines ready in active cache ({active_folder.key_hash}).",
+                summary=warm_summary,
             )
         )
 
@@ -1822,10 +1968,16 @@ def inspect_readiness(
         prefix_reason=prefix_reason,
         fsr4_stale=fsr4_stale,
         fsr4_reason=fsr4_reason,
+        xess_exists=xess_exists,
+        xess_requested=xess_requested,
+        xess_stale=xess_stale,
+        xess_reason=xess_reason,
         shaders_stale=shaders_stale,
         shaders_reason=shaders_reason,
         warm_stale=warm_stale,
         warm_reason=warm_reason,
         hwrt_enabled=hwrt_enabled,
         hdr_enabled=hdr_enabled,
+        wayland_enabled=wayland_enabled,
+        hdr_missing_surface=hdr_missing_surface,
     )

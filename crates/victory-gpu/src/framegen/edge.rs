@@ -178,7 +178,7 @@ fn shader() -> Option<&'static [u8]> {
             read_shader(&folder.join("fg-edge").join("interpolation.dxil"))
                 .inspect_err(|why| {
                     tracing::warn!(
-                        "FidelityFX frame generation: no screen-edge fade ({why}; run ./setup.sh fsr4)"
+                        "FidelityFX frame generation: no screen-edge fade ({why}; install the patched fg-edge/interpolation.dxil)"
                     )
                 })
                 .ok()
@@ -231,7 +231,7 @@ unsafe extern "system" fn create_compute(
     unsafe {
         let create = hook::orig::<ID3D12Device_Vtbl>(this).CreateComputePipelineState;
         MAKING.with(|making| {
-            let (Some(_), Some(code), Some(original)) = (making.get(), shader(), desc.as_ref())
+            let (Some(code), Some(original)) = (making.get().and_then(|_| shader()), desc.as_ref())
             else {
                 return create(this, desc, iid, out);
             };

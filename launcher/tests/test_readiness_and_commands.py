@@ -633,7 +633,7 @@ class ReadinessAndCommandsTests(unittest.TestCase):
             self.assertFalse(fallback_rep.hwrt_enabled)
             self.assertEqual(fallback_rep.missing_prepare_steps, [])
 
-    def test_hdr_enabled_adds_broken_warning_without_adding_prepare_step(self) -> None:
+    def test_hdr_surface_warning_clears_with_wayland_or_gamescope_hdr(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             repo = root / "repo"
@@ -641,24 +641,35 @@ class ReadinessAndCommandsTests(unittest.TestCase):
             repo.mkdir()
             game.mkdir()
             (game / "game_scarlett_master.exe").write_bytes(b"game")
-            (repo / "run.conf.default").write_text("VICTORY_HDR=\n", encoding="utf-8")
+            (repo / "run.conf.default").write_text("VICTORY_HDR=\nVICTORY_WAYLAND=\n", encoding="utf-8")
             (repo / "run.conf").write_text(f"GAME={game}\nVICTORY_HDR=1\n", encoding="utf-8")
 
+            # Without Native Wayland or Gamescope HDR, readiness advises enabling an HDR surface.
             doc = RunConfDocument.load(repo)
             rep = inspect_readiness(repo, doc)
             self.assertTrue(rep.hdr_enabled)
-            hdr_items = [item for item in rep.items if item.step_id == "disable_hdr"]
+            self.assertTrue(rep.hdr_missing_surface)
+            hdr_items = [item for item in rep.items if item.step_id == "enable_wayland_for_hdr"]
             self.assertEqual(len(hdr_items), 1)
             self.assertEqual(hdr_items[0].status, StepStatus.WARNING)
-            self.assertIn("broken", hdr_items[0].summary.lower())
-            self.assertNotIn("disable_hdr", rep.missing_prepare_steps)
+            self.assertNotIn("enable_wayland_for_hdr", rep.missing_prepare_steps)
 
-            # Gamescope HDR alone also surfaces the broken HDR warning.
-            (repo / "run.conf").write_text(f"GAME={game}\n", encoding="utf-8")
-            doc_off = RunConfDocument.load(repo)
-            rep_gs = inspect_readiness(repo, doc_off, gamescope_hdr=True)
+            # Enabling VICTORY_WAYLAND=1 clears the missing-surface warning.
+            (repo / "run.conf").write_text(f"GAME={game}\nVICTORY_HDR=1\nVICTORY_WAYLAND=1\n", encoding="utf-8")
+            doc_wl = RunConfDocument.load(repo)
+            rep_wl = inspect_readiness(repo, doc_wl)
+            self.assertTrue(rep_wl.hdr_enabled)
+            self.assertTrue(rep_wl.wayland_enabled)
+            self.assertFalse(rep_wl.hdr_missing_surface)
+            self.assertFalse(any(item.step_id == "enable_wayland_for_hdr" for item in rep_wl.items))
+
+            # Gamescope --hdr-enabled also satisfies the HDR surface requirement.
+            (repo / "run.conf").write_text(f"GAME={game}\nVICTORY_HDR=1\n", encoding="utf-8")
+            doc_gs = RunConfDocument.load(repo)
+            rep_gs = inspect_readiness(repo, doc_gs, gamescope_hdr=True)
             self.assertTrue(rep_gs.hdr_enabled)
-            self.assertTrue(any(item.step_id == "disable_hdr" for item in rep_gs.items))
+            self.assertFalse(rep_gs.hdr_missing_surface)
+            self.assertFalse(any(item.step_id == "enable_wayland_for_hdr" for item in rep_gs.items))
 
     def test_portal_game_dir_rejected_and_mesa_inst_stamp_avoids_mtime_false_stale(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -708,6 +719,105 @@ class ReadinessAndCommandsTests(unittest.TestCase):
             (mesa_inst / ".um-stamp").write_text(stamp + "\n", encoding="utf-8")
             rep_fresh = inspect_readiness(repo, doc_host, game_dir_valid=True)
             self.assertFalse(rep_fresh.mesa_stale)
+
+    def test_fast_start_early_warmed_readiness_summary(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            (repo / "run.conf.default").write_text("VICTORY_HW_RT=0\n", encoding="utf-8")
+            (repo / "run.conf").write_text("GAME=/game\nVICTORY_HW_RT=0\n", encoding="utf-8")
+            (repo / "config").mkdir()
+            (repo / "config" / "early-pipelines.seed.txt").write_text(
+                "00000000000000000000000000000001\n00000000000000000000000000000002\n",
+                encoding="utf-8",
+            )
+            pipes = repo / "local" / "cache" / "pipelines"
+            active = pipes / "native-shadow-bounds-1-1234567890abcdef" / "00"
+            active.mkdir(parents=True)
+            for idx in (1, 2):
+                (active / f"0000000000000000000000000000000{idx}.pso").write_bytes(b"x" * 128)
+            # Simulate a full ~10 MiB+ known-pipelines catalog where only early subset is warmed.
+            known_bin = pipes / "known-pipelines.bin"
+            with known_bin.open("wb") as fh:
+                fh.truncate(12_000_000)
+
+            doc = RunConfDocument.load(repo)
+            with mock.patch(
+                "victory_launcher.core.readiness.detect_warm_rest_status",
+                return_value=(False, ""),
+            ):
+                rep = inspect_readiness(repo, doc, game_dir_valid=True)
+            warm_item = next(item for item in rep.items if item.step_id == "warm")
+            self.assertEqual(warm_item.status, StepStatus.OK)
+            self.assertIn("Ready (fast start)", warm_item.summary)
+
+            with mock.patch(
+                "victory_launcher.core.readiness.detect_warm_rest_status",
+                return_value=(True, " (12,000/93,000)"),
+            ):
+                rep_bg = inspect_readiness(repo, doc, game_dir_valid=True)
+            warm_bg = next(item for item in rep_bg.items if item.step_id == "warm")
+            self.assertEqual(warm_bg.status, StepStatus.OK)
+            self.assertIn("background tail warming active (12,000/93,000)", warm_bg.summary)
+
+    def test_xess_readiness_command_and_stale_pin(self) -> None:
+        from victory_launcher.core.version_control import detect_changed_setup_steps
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            good_bytes = b"fake-libxess-v3.0.2"
+            good_hash = hashlib.sha256(good_bytes).hexdigest()
+            (repo / "setup.sh").write_text(
+                f"XESS=(https://example.invalid/libxess.dll {good_hash})\n",
+                encoding="utf-8",
+            )
+            (repo / "run.conf.default").write_text(
+                "VICTORY_FSR=\nVICTORY_XESS=\nVICTORY_XESS_HOST=\n",
+                encoding="utf-8",
+            )
+            (repo / "run.conf").write_text("GAME=/game\n", encoding="utf-8")
+
+            cmd = setup_script_command(repo, ["xess"])
+            self.assertEqual(cmd.argv, ("bash", str(repo / "setup.sh"), "xess"))
+            self.assertEqual(
+                detect_changed_setup_steps([], setup_sh_diff="+XESS=(url newhash)\n"),
+                ["xess"],
+            )
+
+            # Optional when neither requested nor installed.
+            doc_off = RunConfDocument.load(repo)
+            rep_off = inspect_readiness(repo, doc_off, game_dir_valid=True)
+            xess_off = next(item for item in rep_off.items if item.step_id == "xess")
+            self.assertEqual(xess_off.status, StepStatus.OPTIONAL)
+            self.assertNotIn("xess", rep_off.missing_prepare_steps)
+
+            # Needs action when requested via VICTORY_XESS and DLL is missing.
+            (repo / "run.conf").write_text("GAME=/game\nVICTORY_XESS=quality\n", encoding="utf-8")
+            doc_on = RunConfDocument.load(repo)
+            rep_missing = inspect_readiness(repo, doc_on, game_dir_valid=True)
+            xess_missing = next(item for item in rep_missing.items if item.step_id == "xess")
+            self.assertEqual(xess_missing.status, StepStatus.NEEDS_ACTION)
+            self.assertIn("xess", rep_missing.missing_prepare_steps)
+
+            # Matching DLL marks OK and clears missing_prepare_steps.
+            dll_path = repo / "deps" / "xess" / "libxess.dll"
+            dll_path.parent.mkdir(parents=True)
+            dll_path.write_bytes(good_bytes)
+            rep_ok = inspect_readiness(repo, doc_on, game_dir_valid=True)
+            xess_ok = next(item for item in rep_ok.items if item.step_id == "xess")
+            self.assertEqual(xess_ok.status, StepStatus.OK)
+            self.assertNotIn("xess", rep_ok.missing_prepare_steps)
+
+            # Hash mismatch flags stale even when not explicitly requested.
+            dll_path.write_bytes(b"outdated-libxess")
+            rep_stale = inspect_readiness(repo, doc_off, game_dir_valid=True)
+            xess_stale = next(item for item in rep_stale.items if item.step_id == "xess")
+            self.assertEqual(xess_stale.status, StepStatus.NEEDS_ACTION)
+            self.assertTrue(rep_stale.xess_stale)
+            self.assertIn("xess", rep_stale.missing_prepare_steps)
 
     def test_returning_from_unstable_to_main_does_not_loop_shaders_stale(self) -> None:
         """Regression test: returning to main after unstable leaves newer unstable VSH2 files in
@@ -871,6 +981,30 @@ class ReadinessAndCommandsTests(unittest.TestCase):
                 0.0,
             )
             self.assertEqual(
+                detect_hwrt_shader_log_mtime(repo, expected_source=h_unstable, hwrt_mode="hwrt"),
+                0.0,
+            )
+
+            # 7. Verify legacy `victory shaders` logs (before `.translated-sets` / translator summary)
+            # are still recognized via the host HWRT line, while a mismatched translator summary is NOT
+            # overridden by that legacy line.
+            slog.write_text(
+                "2026-12-11T16:51:45.715275Z  INFO victory_gpu::host: the ray-tracing node test by the card's own instruction on=true\n"
+                f"translator   source={h_main} version=20 fork=15 hw_rt=hwrt\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                detect_hwrt_shader_log_mtime(repo, expected_source=h_unstable, hwrt_mode="hwrt"),
+                0.0,
+            )
+            slog.write_text(
+                "\x1b[2m2026-12-11T16:51:45.715275Z\x1b[0m \x1b[32m INFO\x1b[0m "
+                "\x1b[2mvictory_gpu::host\x1b[0m\x1b[2m:\x1b[0m the ray-tracing node test by the card's "
+                "own instruction \x1b[3mon\x1b[0m\x1b[2m=\x1b[0mtrue\n"
+                "25694 shaders in the cache, 195 do not translate, 122 s\n",
+                encoding="utf-8",
+            )
+            self.assertGreater(
                 detect_hwrt_shader_log_mtime(repo, expected_source=h_unstable, hwrt_mode="hwrt"),
                 0.0,
             )

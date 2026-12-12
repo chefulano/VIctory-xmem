@@ -1763,7 +1763,7 @@ mod tests {
                 let scale = 2.0 / n as f32 / 32768.0;
                 let mut tabled = vec![0f32; n];
                 let mut untabled = vec![0f32; n];
-                imdct_half(&input, &mut tabled, scale);
+                imdct_half_f64(&input, &mut tabled, scale);
                 imdct_half_untabled(&input, &mut untabled, scale);
                 let tabled: Vec<u32> = tabled.iter().map(|v| v.to_bits()).collect();
                 let untabled: Vec<u32> = untabled.iter().map(|v| v.to_bits()).collect();

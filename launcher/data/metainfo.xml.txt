@@ -50,7 +50,12 @@
   <content_rating type="oars-1.1" />
 
   <releases>
-    <release version="@VERSION@" date="2026-12-11">
+    <release version="@VERSION@" date="2026-12-12">
+      <description>
+        <p>Auto-detect 8 GB AMD GPUs with a pre-tuned Series S compact VRAM profile (Title VRAM cap 1024 MiB, Texture VRAM soft/hard limits 80%/86% with line eviction, Mip Drop 1, RT and Frame Generation off without forcing a shader re-warm), expose the VRAM budget switches in Game Settings, and proactively flag existing 8 GB users after updating Xmemlauncher with a one-time side-by-side review prompt.</p>
+      </description>
+    </release>
+    <release version="0.3.0" date="2026-12-11">
       <description>
         <p>Add a native Benchmarks tab modeled after GNOME Resources and Mission Center: run automated benchmarks with your own run.conf (My Config), BuildWatch 1440p, or PortWatch 4K presets; monitor live 1 Hz GPU telemetry sparklines and real-time FPS progress; inspect interactive FPS, frame time, CPU vs GPU breakdown, draw count, percentile, VRAM, GPU load, power, and clock graphs; compare saved runs side-by-side with signed deltas and dashed overlay curves; view captured benchmark screenshots in a lightbox; and export BuildWatch JSON, plain text, or Markdown summaries.</p>
       </description>

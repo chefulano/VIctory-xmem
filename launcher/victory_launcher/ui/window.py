@@ -76,7 +76,13 @@ from victory_launcher.core.readiness import (
     snapshot_mode_stamps,
     snapshot_stamps_before_checkout,
 )
-from victory_launcher.core.recommendations import RecommendationPlan, generate_recommendations
+from victory_launcher.core.recommendations import (
+    RECOMMENDATION_REVISION,
+    HardwarePromptDecision,
+    RecommendationPlan,
+    evaluate_hardware_prompt,
+    generate_recommendations,
+)
 from victory_launcher.core.run_conf import RunConfDocument
 from victory_launcher.core.updates import (
     UpdateState,
@@ -145,6 +151,12 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         super().__init__(application=application)
         self._state = state
         self._cfg = LauncherConfig.load()
+        self._previous_launcher_version: str = self._cfg.last_launcher_version
+        self._had_existing_config: bool = bool(
+            self._cfg.repo_path
+            or self._cfg.declined_hardware_signature
+            or self._cfg.last_launcher_version
+        )
         self._repo: Path | None = None
         self._doc: RunConfDocument | None = None
         self._cache_report: CacheReport | None = None
@@ -152,6 +164,8 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self._expected_source_id: str = ""
         self._hw_profile: HardwareProfile | None = None
         self._hw_plan: RecommendationPlan | None = None
+        self._hw_prompt: HardwarePromptDecision | None = None
+        self._low_vram_dialog_shown: bool = False
         self._update_status: UpdateStatus | None = None
         self._update_check_in_flight: bool = False
         self._update_check_notify: bool = False
@@ -1251,44 +1265,89 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         if self._hw_profile is None:
             return
         self._hw_plan = generate_recommendations(self._hw_profile, self._doc)
-        sig = self._hw_profile.signature
-        declined = self._cfg.declined_hardware_signature == sig
+        has_existing_run_conf = bool(
+            self._doc is not None and self._doc.exists and bool(self._doc.explicit)
+        )
+        decision = evaluate_hardware_prompt(
+            self._hw_plan,
+            has_repo=self._repo is not None,
+            declined_signature=self._cfg.declined_hardware_signature,
+            declined_revision=self._cfg.declined_recommendation_revision,
+            acknowledged_low_vram_revision=self._cfg.acknowledged_low_vram_notice_revision,
+            previous_launcher_version=self._previous_launcher_version,
+            current_launcher_version=config.VERSION,
+            had_existing_config=self._had_existing_config,
+            has_existing_run_conf=has_existing_run_conf,
+        )
+        self._hw_prompt = decision
         self._hardware.update_plan(
             self._hw_plan,
             self._settings.display_settings,
-            declined=declined,
+            declined=decision.is_declined,
         )
-        show_banner = (
-            self._repo is not None
-            and not declined
-            and bool(self._hw_plan.actionable_changes)
-        )
-        if show_banner:
-            self.hardware_banner.set_title(
-                f"Detected {self._hw_profile.gpu.model} ({self._hw_profile.gpu.vram_gb_label}) — "
-                f"{len(self._hw_plan.actionable_changes)} optional recommended setting(s) available."
-            )
-        self.hardware_banner.set_revealed(show_banner)
+        if decision.show_banner:
+            self.hardware_banner.set_title(decision.banner_title)
+            self.hardware_banner.set_button_label(decision.banner_button_label)
+        self.hardware_banner.set_revealed(decision.show_banner)
 
-    @Gtk.Template.Callback()
-    def on_hardware_banner_clicked(self, _banner: Adw.Banner) -> None:
+        cfg_dirty = False
+        if self._cfg.last_launcher_version != config.VERSION:
+            self._cfg.last_launcher_version = config.VERSION
+            cfg_dirty = True
+
+        if (
+            self._repo is not None
+            and decision.is_compact_vram
+            and not self._hw_plan.actionable_changes
+            and self._cfg.acknowledged_low_vram_notice_revision < RECOMMENDATION_REVISION
+        ):
+            self._cfg.acknowledged_low_vram_notice_revision = RECOMMENDATION_REVISION
+            cfg_dirty = True
+
+        if decision.auto_prompt_dialog and not self._low_vram_dialog_shown:
+            self._low_vram_dialog_shown = True
+            self._cfg.acknowledged_low_vram_notice_revision = RECOMMENDATION_REVISION
+            cfg_dirty = True
+            self._cfg.save()
+            cfg_dirty = False
+            self._open_hardware_recommendations_dialog()
+
+        if cfg_dirty:
+            self._cfg.save()
+
+    def _open_hardware_recommendations_dialog(self) -> None:
         if self._hw_plan is None:
             return
+        decision = self._hw_prompt
         dialogs.show_hardware_recommendations_dialog(
             self,
             plan=self._hw_plan,
             display_settings=self._settings.display_settings,
             on_apply=self._apply_hardware_recommendations,
             on_decline=self._decline_hardware_recommendations,
+            heading=decision.dialog_heading if decision else "",
+            intro_override=decision.dialog_intro if decision else "",
+            apply_label=decision.dialog_apply_label if decision else "",
         )
 
+    @Gtk.Template.Callback()
+    def on_hardware_banner_clicked(self, _banner: Adw.Banner) -> None:
+        self._open_hardware_recommendations_dialog()
+
     def _apply_hardware_recommendations(self, edits: dict[str, str]) -> None:
+        if self._cfg.acknowledged_low_vram_notice_revision < RECOMMENDATION_REVISION:
+            self._cfg.acknowledged_low_vram_notice_revision = RECOMMENDATION_REVISION
+            self._cfg.last_launcher_version = config.VERSION
+            self._cfg.save()
         self._save_run_conf_edits(dict(edits))
         self.hardware_banner.set_revealed(False)
 
     def _decline_hardware_recommendations(self) -> None:
         if self._hw_profile is not None:
             self._cfg.declined_hardware_signature = self._hw_profile.signature
+            self._cfg.declined_recommendation_revision = RECOMMENDATION_REVISION
+            self._cfg.acknowledged_low_vram_notice_revision = RECOMMENDATION_REVISION
+            self._cfg.last_launcher_version = config.VERSION
             self._cfg.save()
         self.hardware_banner.set_revealed(False)
         self._rebuild_hardware_plan()

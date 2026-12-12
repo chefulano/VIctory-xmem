@@ -1,0 +1,832 @@
+diff --git a/crates/victory-gpu/src/descriptor/host.rs b/crates/victory-gpu/src/descriptor/host.rs
+index c31c466..094e856 100644
+--- a/crates/victory-gpu/src/descriptor/host.rs
++++ b/crates/victory-gpu/src/descriptor/host.rs
+@@ -3799,7 +3799,7 @@ impl HostHeap {
+             {
+                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                 let len = crate::resource::placed_bytes(resource).unwrap_or(1);
+-                if crate::texture::mapped_bytes(address as *const u8, len as usize) == 0 {
++                if !crate::texture::any_mapped(address as *const u8, len as usize) {
+                     LATE[4].fetch_add(1, Relaxed);
+                     continue;
+                 }
+diff --git a/crates/victory-gpu/src/resource.rs b/crates/victory-gpu/src/resource.rs
+index 9f937bb..6f95119 100644
+--- a/crates/victory-gpu/src/resource.rs
++++ b/crates/victory-gpu/src/resource.rs
+@@ -1738,6 +1738,16 @@ fn textures() -> std::sync::RwLockReadGuard<'static, std::collections::BTreeSet<
+     crate::texture::action_memory::read_timed(&TEXTURES, 3)
+ }
+ 
++/// Shared read guard on [`TEXTURES`] without draining `TEXTURES_NEW`: used
++/// inside chunked background sweeps after a single upfront [`textures_drain`]
++/// so the sweep never takes `TEXTURES.write()` mid-walk and starves render/drop
++/// threads.
++#[cfg(windows)]
++fn textures_read_nodrain() -> std::sync::RwLockReadGuard<'static, std::collections::BTreeSet<usize>>
++{
++    crate::texture::action_memory::read_timed(&TEXTURES, 3)
++}
++
+ /// Exclusive write guard on [`TEXTURES`], draining pending additions first
+ /// (used only by `Drop for Resource`).
+ #[cfg(windows)]
+@@ -3090,7 +3100,7 @@ fn backing_gone_raw(addr: usize, desc: &ResourceDesc, base: u32) -> bool {
+         return false;
+     }
+     let bytes = desc_bytes_from(desc, base).unwrap_or(0);
+-    bytes > 0 && crate::texture::mapped_bytes(addr as *const u8, bytes as usize) == 0
++    bytes > 0 && !crate::texture::any_mapped(addr as *const u8, bytes as usize)
+ }
+ 
+ /// Proactive unmapped-backing evictions below the pressure line (count, bytes).
+@@ -3661,13 +3671,15 @@ pub(crate) fn let_go_idle() {
+     if keep.room == u64::MAX {
+         // Below the pressure line: evict aged copies AND proactively reap
+         // placed textures whose guest backing is already completely unmapped
+-        // (15 s idle, `mapped_bytes == 0`). Walk `sweep_members()` in short
+-        // locked chunks so every live filled texture is visited promptly.
++        // (15 s idle, `!any_mapped`). Walk `sweep_members()` in short locked
++        // chunks after a single upfront `textures_drain()` so `TEXTURES.write()`
++        // is never acquired mid-walk.
+         const PART: usize = 8192;
+-        const CHUNK: usize = 128;
++        const CHUNK: usize = 64;
+         static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+         let part = if idle_ms < 60_000 { usize::MAX } else { PART };
+         let mut cursor = if part == PART { FROM.load(Relaxed) } else { 0 };
++        textures_drain();
+         let members: Vec<usize> = sweep_members().iter().copied().collect();
+         let start_idx = if cursor == 0 {
+             0
+@@ -3682,7 +3694,7 @@ pub(crate) fn let_go_idle() {
+             let take = CHUNK.min(part - visited).min(total_members - visited);
+             let mut evicted: Vec<(std::sync::Arc<HostTexture>, usize)> = Vec::new();
+             {
+-                let all = textures();
++                let all = textures_read_nodrain();
+                 for _ in 0..take {
+                     let at = members[idx];
+                     idx += 1;
+@@ -3713,10 +3725,10 @@ pub(crate) fn let_go_idle() {
+             .filter(|&(_, addr, base, ref desc)| backing_gone_raw(addr, desc, base))
+             .map(|(at, addr, base, _)| (at, addr, base))
+             .collect();
+-        for chunk in confirmed_gone.chunks(128) {
++        for chunk in confirmed_gone.chunks(64) {
+             let mut evicted: Vec<(std::sync::Arc<HostTexture>, usize)> = Vec::new();
+             {
+-                let all = textures();
++                let all = textures_read_nodrain();
+                 for &(at, addr, base) in chunk {
+                     if all.contains(&at)
+                         && let Some(host) = take_gone_verified(at, addr, base, age)
+@@ -3764,17 +3776,18 @@ pub(crate) fn let_go_idle() {
+             move_out(&draining, 64 << 20);
+         }
+     } else if !quiet(open && keep.room == 0) {
+-        // Snapshot the sweep membership set without holding `textures()`, then
+-        // inspect in short locked chunks (zero syscalls under `textures()`) and
+-        // probe guest mappings outside `textures()` so `picked_textures` and
+-        // `Drop for Resource` never wait 15-30 ms behind a table walk.
+-        const SCAN_CHUNK: usize = 128;
+-        const EVICT_CHUNK: usize = 128;
++        // Snapshot the sweep membership set without holding `textures()`, drain
++        // pending additions once, then inspect in short read-locked chunks (zero
++        // `TEXTURES.write()` acquisitions and zero syscalls under `TEXTURES`)
++        // and probe guest mappings outside `TEXTURES`.
++        const SCAN_CHUNK: usize = 64;
++        const EVICT_CHUNK: usize = 64;
++        textures_drain();
+         let members: Vec<usize> = sweep_members().iter().copied().collect();
+         let mut candidates: Vec<(usize, usize, u32, ResourceDesc, bool, u64, u64, Option<crate::pool::Piece>)> =
+             Vec::new();
+         for chunk in members.chunks(SCAN_CHUNK) {
+-            let all = textures();
++            let all = textures_read_nodrain();
+             for &at in chunk {
+                 if !all.contains(&at) {
+                     continue;
+@@ -3861,7 +3874,7 @@ pub(crate) fn let_go_idle() {
+         for chunk in to_empty.chunks(EVICT_CHUNK) {
+             let mut evicted: Vec<(std::sync::Arc<HostTexture>, usize)> = Vec::new();
+             {
+-                let all = textures();
++                let all = textures_read_nodrain();
+                 for &at in chunk {
+                     if all.contains(&at)
+                         && let Some(host) = take_idle(at, idle_ms, age, &mut 0)
+@@ -3885,7 +3898,7 @@ pub(crate) fn let_go_idle() {
+             }
+             let mut evicted: Vec<(std::sync::Arc<HostTexture>, usize)> = Vec::new();
+             {
+-                let all = textures();
++                let all = textures_read_nodrain();
+                 for &at in chunk {
+                     if back >= keep.back {
+                         break;
+@@ -3924,7 +3937,7 @@ pub(crate) fn let_go_idle() {
+             }
+             let mut evicted: Vec<(std::sync::Arc<HostTexture>, usize)> = Vec::new();
+             {
+-                let all = textures();
++                let all = textures_read_nodrain();
+                 for &at in chunk {
+                     if room >= keep.room {
+                         break;
+@@ -5232,36 +5245,60 @@ fn trim_placed_later(length: usize) {
+             .spawn(move || {
+                 use std::ops::Bound::{Excluded, Unbounded};
+                 let mut cursor = None;
+-                let mut removed = Vec::with_capacity(64);
++                let mut candidates = Vec::with_capacity(16);
++                let mut removed = Vec::with_capacity(16);
+                 while receiver.recv().is_ok() {
+                     for _ in 0..32 {
+-                        let mut map = PLACED_TEXTURES.write().unwrap_or_else(|e| e.into_inner());
+-                        if map.len() <= KEEP {
+-                            break;
+-                        }
+-                        for _ in 0..64 {
+-                            let next = cursor
+-                                .and_then(|k| map.range((Excluded(k), Unbounded)).next())
+-                                .or_else(|| map.first_key_value());
+-                            let Some((&k, &v)) = next else {
++                        candidates.clear();
++                        {
++                            let map = PLACED_TEXTURES.read().unwrap_or_else(|e| e.into_inner());
++                            if map.len() <= KEEP {
+                                 break;
+-                            };
+-                            cursor = Some(k);
+-                            let r = resource(v as This);
+-                            if r.object.owners() == 1
+-                                && fills(&r.desc)
+-                                && r.host.made.try_lock().is_ok_and(|m| m.is_none())
+-                                && !crate::texture::host_wrote(v)
+-                            {
+-                                map.remove(&k);
+-                                removed.push(Placed(v));
+-                                if map.len() == KEEP {
++                            }
++                            for _ in 0..64 {
++                                let next = cursor
++                                    .and_then(|k| map.range((Excluded(k), Unbounded)).next())
++                                    .or_else(|| map.first_key_value());
++                                let Some((&k, &v)) = next else {
++                                    break;
++                                };
++                                cursor = Some(k);
++                                let r = resource(v as This);
++                                if r.object.owners() == 1
++                                    && fills(&r.desc)
++                                    && r.host.made.try_lock().is_ok_and(|m| m.is_none())
++                                    && !crate::texture::host_wrote(v)
++                                {
++                                    candidates.push((k, v));
++                                    if candidates.len() >= 16 {
++                                        break;
++                                    }
++                                }
++                            }
++                        }
++                        if !candidates.is_empty() {
++                            let mut map =
++                                PLACED_TEXTURES.write().unwrap_or_else(|e| e.into_inner());
++                            for &(k, v) in &candidates {
++                                if map.len() <= KEEP {
+                                     break;
+                                 }
++                                if map.get(&k) == Some(&v) {
++                                    let r = resource(v as This);
++                                    if r.object.owners() == 1
++                                        && fills(&r.desc)
++                                        && r.host.made.try_lock().is_ok_and(|m| m.is_none())
++                                        && !crate::texture::host_wrote(v)
++                                    {
++                                        map.remove(&k);
++                                        removed.push(Placed(v));
++                                    }
++                                }
+                             }
++                            drop(map);
++                            removed.clear();
+                         }
+-                        drop(map);
+-                        removed.clear();
++                        std::thread::yield_now();
+                     }
+                 }
+             })
+diff --git a/crates/victory-gpu/src/texture.rs b/crates/victory-gpu/src/texture.rs
+index 1804099..898504f 100644
+--- a/crates/victory-gpu/src/texture.rs
++++ b/crates/victory-gpu/src/texture.rs
+@@ -2911,7 +2911,14 @@ pub(crate) fn staged(resource: This, ask: bool) -> Option<(u64, bool)> {
+ /// `Memory::land` asks it before it reads a header all the same: a read of a
+ /// page gone by then gives zeros, which is no structure (see there).
+ pub(crate) fn gpu_mapped(at: *const u8, len: usize) -> bool {
+-    (crate::um::resident(at as usize, len)) || committed(at, len)
++    let start = at as usize;
++    if crate::um::resident(start, len) {
++        return true;
++    }
++    if let Some(there) = crate::inplace::shown_bytes(start, len) {
++        return there >= len as u64;
++    }
++    committed(at, len)
+ }
+ 
+ #[track_caller]
+@@ -3040,6 +3047,9 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
+     // stayed due: 1,663 textures "uploaded in part" kept the pass over the
+     // heap's views at 90-160 ms a frame (run 81).
+     const BLOCK: usize = 64 << 10;
++    if !crate::um::lazy::touches(start, len) {
++        return mapped_bytes_plain_batched(start, end);
++    }
+     let mut there = 0u64;
+     let mut block = start & !(BLOCK - 1);
+     while block < end {
+@@ -3052,6 +3062,80 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
+     there
+ }
+ 
++/// Fast-path batched `K32QueryWorkingSetEx` across 64 KiB block heads (up to
++/// 256 blocks = 16 MiB per syscall) for [`mapped_bytes`] outside lazy ranges.
++fn mapped_bytes_plain_batched(start: usize, end: usize) -> u64 {
++    use windows_sys::Win32::System::ProcessStatus::{
++        K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION,
++    };
++    use windows_sys::Win32::System::Threading::GetCurrentProcess;
++    const BLOCK: usize = 64 << 10;
++    const KERNEL_PAGE: usize = 4096;
++    let mut there = 0u64;
++    let mut block = start & !(BLOCK - 1);
++    // SAFETY: plain data.
++    let mut info: [PSAPI_WORKING_SET_EX_INFORMATION; 256] = unsafe { std::mem::zeroed() };
++    let mut spans: [(usize, u64); 256] = [(0, 0); 256];
++    while block < end {
++        let mut n = 0usize;
++        while block < end && n < info.len() {
++            let lo = block.max(start);
++            let hi = block.saturating_add(BLOCK).min(end);
++            info[n].VirtualAddress = (lo & !(KERNEL_PAGE - 1)) as *mut _;
++            spans[n] = (lo, (hi - lo) as u64);
++            n += 1;
++            block = block.saturating_add(BLOCK);
++        }
++        // SAFETY: `n` entries of the size given; our own process.
++        let asked = unsafe {
++            K32QueryWorkingSetEx(
++                GetCurrentProcess(),
++                info.as_mut_ptr().cast(),
++                (n * size_of::<PSAPI_WORKING_SET_EX_INFORMATION>()) as u32,
++            )
++        } != 0;
++        for i in 0..n {
++            // SAFETY: plain data filled by `K32QueryWorkingSetEx`.
++            let valid = asked && unsafe { info[i].VirtualAttributes.Flags } & 1 != 0;
++            let mut byte = [0u8];
++            if valid || crate::host::read_into(spans[i].0 as *const u8, &mut byte) {
++                there += spans[i].1;
++            }
++        }
++    }
++    there
++}
++
++/// Whether ANY 64 KiB block of `[at, at + len)` is mapped/readable —
++/// semantically identical to `mapped_bytes(at, len) > 0`, but returns on the
++/// first readable block instead of querying every block of multi-MiB textures.
++pub(crate) fn any_mapped(at: *const u8, len: usize) -> bool {
++    if len == 0 {
++        return false;
++    }
++    let start = at as usize;
++    let end = start.saturating_add(len);
++    if crate::um::resident(start, 1) {
++        return true;
++    }
++    if let Some(there) = crate::inplace::shown_bytes(start, len) {
++        return there > 0;
++    }
++    if !committed(at, 1) && !committed((end - 1) as *const u8, 1) {
++        return false;
++    }
++    const BLOCK: usize = 64 << 10;
++    let mut block = start & !(BLOCK - 1);
++    while block < end {
++        let lo = block.max(start);
++        if readable(lo, 1, true).0 == 1 {
++            return true;
++        }
++        block = block.saturating_add(BLOCK);
++    }
++    false
++}
++
+ /// The staging state of a title texture, made on first use.
+ fn staging(
+     resource: This,
+diff --git a/patches/mesa.patch b/patches/mesa.patch
+index a0b56ee..4971435 100644
+--- a/patches/mesa.patch
++++ b/patches/mesa.patch
+@@ -1,5 +1,5 @@
+ diff --git a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
+-index 6abb751..af53c47 100644
++index 6abb751..acba4de 100644
+ --- a/src/amd/vulkan/radv_cmd_buffer.c
+ +++ b/src/amd/vulkan/radv_cmd_buffer.c
+ @@ -68,7 +68,7 @@ typedef enum {
+@@ -27,7 +27,7 @@ index 6abb751..af53c47 100644
+        RADV_BO_PRIORITY_UPLOAD_BUFFER, 0, true, &bo);
+  
+     if (result != VK_SUCCESS) {
+-@@ -7919,13 +7920,95 @@ radv_stage_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2 src_s
++@@ -7919,13 +7920,96 @@ radv_stage_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2 src_s
+        cmd_buffer->state.flush_bits |= AC_BARRIER_PFP_SYNC_ME;
+  }
+  
+@@ -68,7 +68,7 @@ index 6abb751..af53c47 100644
+ +          pdev->info.tcc_rb_non_coherent;
+ +}
+ +
+-+static uint32_t radv_pre_rb_reasons[6];
+++static uint32_t radv_pre_rb_reasons[7];
+ +
+ +static inline void
+ +radv_cmd_buffer_need_pre_rb_flush(struct radv_cmd_buffer *cmd_buffer, uint8_t mask, unsigned reason)
+@@ -80,10 +80,11 @@ index 6abb751..af53c47 100644
+ +         const uint32_t n = p_atomic_inc_return(&radv_pre_rb_reasons[reason]);
+ +         if ((n & 0xffff) == 0) {
+ +            fprintf(stderr,
+-+                    "radv: pre-RB flush triggers: exec=%u render=%u mem=%u undef=%u layout=%u wait=%u\n",
+++                    "radv: pre-RB flush triggers: exec=%u render=%u mem=%u undef_alias=%u layout=%u wait=%u undef_ded=%u\n",
+ +                    p_atomic_read(&radv_pre_rb_reasons[0]), p_atomic_read(&radv_pre_rb_reasons[1]),
+ +                    p_atomic_read(&radv_pre_rb_reasons[2]), p_atomic_read(&radv_pre_rb_reasons[3]),
+-+                    p_atomic_read(&radv_pre_rb_reasons[4]), p_atomic_read(&radv_pre_rb_reasons[5]));
+++                    p_atomic_read(&radv_pre_rb_reasons[4]), p_atomic_read(&radv_pre_rb_reasons[5]),
+++                    p_atomic_read(&radv_pre_rb_reasons[6]));
+ +         }
+ +      }
+ +   }
+@@ -124,7 +125,7 @@ index 6abb751..af53c47 100644
+  /*
+   * In vulkan barriers have two kinds of operations:
+   *
+-@@ -7955,17 +8038,22 @@ can_skip_buffer_l2_flushes(struct radv_device *device)
++@@ -7955,17 +8039,22 @@ can_skip_buffer_l2_flushes(struct radv_device *device)
+   * use our knowledge of past usage to optimize flushes away.
+   */
+  
+@@ -152,7 +153,7 @@ index 6abb751..af53c47 100644
+     bool image_is_coherent = image ? radv_image_is_l2_coherent(device, image, range) : false;
+     enum ac_barrier_flags flush_bits = 0;
+  
+-@@ -7982,8 +8070,9 @@ radv_src_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2
++@@ -7982,8 +8071,9 @@ radv_src_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2
+     if (src_flags & (VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR)) {
+        /* since the STORAGE bit isn't set we know that this is a meta operation.
+         * on the dst flush side we skip CB/DB flushes without the STORAGE bit, so
+@@ -164,7 +165,7 @@ index 6abb751..af53c47 100644
+           if (vk_format_is_depth_or_stencil(image->vk.format)) {
+              flush_bits |= AC_BARRIER_SYNC_AND_INV_DB;
+           } else {
+-@@ -7991,12 +8080,32 @@ radv_src_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2
++@@ -7991,12 +8081,32 @@ radv_src_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2
+           }
+        }
+  
+@@ -201,7 +202,7 @@ index 6abb751..af53c47 100644
+        if (!image_is_coherent)
+           flush_bits |= AC_BARRIER_WB_L2;
+     }
+-@@ -8018,19 +8127,52 @@ radv_src_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2
++@@ -8018,19 +8128,52 @@ radv_src_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2
+     }
+  
+     if (src_flags & VK_ACCESS_2_TRANSFER_WRITE_BIT) {
+@@ -261,7 +262,7 @@ index 6abb751..af53c47 100644
+  /* Return the latest PWS acquire point at which a barrier's destination stages may wait. */
+  static enum ac_pws_acquire_point
+  radv_dst_stage_to_acquire_point(VkPipelineStageFlags2 dst_stages)
+-@@ -8071,22 +8213,97 @@ radv_merge_pws_acquire_point(struct radv_cmd_buffer *cmd_buffer, VkPipelineStage
++@@ -8071,22 +8214,97 @@ radv_merge_pws_acquire_point(struct radv_cmd_buffer *cmd_buffer, VkPipelineStage
+     cmd_buffer->state.pws_acquire_point = MAX2(point, cmd_buffer->state.pws_acquire_point);
+  }
+  
+@@ -365,7 +366,7 @@ index 6abb751..af53c47 100644
+  
+     if (image) {
+        if (!(image->vk.usage & VK_IMAGE_USAGE_2_STORAGE_BIT_KHR)) {
+-@@ -8100,11 +8317,26 @@ radv_dst_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2
++@@ -8100,11 +8318,26 @@ radv_dst_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2
+           has_DB_meta = false;
+     }
+  
+@@ -394,7 +395,7 @@ index 6abb751..af53c47 100644
+  
+     if (dst_flags & (VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_CONDITIONAL_RENDERING_READ_BIT_EXT)) {
+        /* SMEM loads are used to read compute dispatch size in shaders */
+-@@ -8183,6 +8415,47 @@ radv_dst_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2
++@@ -8183,6 +8416,47 @@ radv_dst_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2
+     return flush_bits;
+  }
+  
+@@ -442,7 +443,7 @@ index 6abb751..af53c47 100644
+  void
+  radv_emit_resolve_barrier(struct radv_cmd_buffer *cmd_buffer, const struct radv_resolve_barrier *barrier)
+  {
+-@@ -8231,13 +8504,15 @@ radv_emit_resolve_barrier(struct radv_cmd_buffer *cmd_buffer, const struct radv_
++@@ -8231,13 +8505,15 @@ radv_emit_resolve_barrier(struct radv_cmd_buffer *cmd_buffer, const struct radv_
+     radv_gang_barrier(cmd_buffer, barrier->src_stage_mask, barrier->dst_stage_mask);
+  }
+  
+@@ -459,7 +460,7 @@ index 6abb751..af53c47 100644
+     /* If we have a stencil layout that's different from depth, we need to
+      * perform the stencil transition separately.
+      */
+-@@ -8247,18 +8522,20 @@ radv_handle_image_transition_separate(struct radv_cmd_buffer *cmd_buffer, struct
++@@ -8247,18 +8523,20 @@ radv_handle_image_transition_separate(struct radv_cmd_buffer *cmd_buffer, struct
+        /* Depth-only transitions. */
+        if (range->aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) {
+           aspect_range.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+@@ -486,7 +487,7 @@ index 6abb751..af53c47 100644
+  }
+  
+  static void
+-@@ -8954,12 +9231,46 @@ radv_EndCommandBuffer(VkCommandBuffer commandBuffer)
++@@ -8954,12 +9232,46 @@ radv_EndCommandBuffer(VkCommandBuffer commandBuffer)
+         */
+        cmd_buffer->state.flush_bits |= cmd_buffer->active_query_flush_bits;
+  
+@@ -537,7 +538,7 @@ index 6abb751..af53c47 100644
+  
+        /* Since NGG streamout uses GDS, we need to make GDS idle when
+         * we leave the IB, otherwise another process might overwrite
+-@@ -8997,6 +9308,33 @@ radv_EndCommandBuffer(VkCommandBuffer commandBuffer)
++@@ -8997,6 +9309,33 @@ radv_EndCommandBuffer(VkCommandBuffer commandBuffer)
+  
+        /* Execute cache flushes at the end of command buffers. */
+        radv_emit_cache_flush(cmd_buffer, false);
+@@ -571,7 +572,7 @@ index 6abb751..af53c47 100644
+     }
+  
+     radv_describe_end_cmd_buffer(cmd_buffer);
+-@@ -10571,6 +10909,17 @@ radv_CmdExecuteCommands(VkCommandBuffer commandBuffer, uint32_t commandBufferCou
++@@ -10571,6 +10910,17 @@ radv_CmdExecuteCommands(VkCommandBuffer commandBuffer, uint32_t commandBufferCou
+  
+        /* Make sure CP DMA is idle on primary prior to executing secondary. */
+        primary->state.flush_bits |= AC_BARRIER_SYNC_CP_DMA;
+@@ -589,7 +590,7 @@ index 6abb751..af53c47 100644
+  
+        /* Emit pending flushes on primary prior to executing secondary */
+        radv_emit_cache_flush(primary, false);
+-@@ -10668,6 +11017,15 @@ radv_CmdExecuteCommands(VkCommandBuffer commandBuffer, uint32_t commandBufferCou
++@@ -10668,6 +11018,15 @@ radv_CmdExecuteCommands(VkCommandBuffer commandBuffer, uint32_t commandBufferCou
+      *    buffers."
+      */
+     radv_invalidate_state(primary);
+@@ -605,7 +606,7 @@ index 6abb751..af53c47 100644
+  }
+  
+  static void
+-@@ -10679,9 +11037,15 @@ radv_mark_noncoherent_rb(struct radv_cmd_buffer *cmd_buffer)
++@@ -10679,9 +11038,15 @@ radv_mark_noncoherent_rb(struct radv_cmd_buffer *cmd_buffer)
+     /* Have to be conservative in cmdbuffers with inherited attachments. */
+     if (!render->has_image_views) {
+        cmd_buffer->state.rb_noncoherent_dirty = true;
+@@ -621,7 +622,7 @@ index 6abb751..af53c47 100644
+     for (uint32_t i = 0; i < render->color_att_count; i++) {
+        const struct radv_image_view *iview = render->color_att[i].iview;
+  
+-@@ -10692,17 +11056,26 @@ radv_mark_noncoherent_rb(struct radv_cmd_buffer *cmd_buffer)
++@@ -10692,17 +11057,26 @@ radv_mark_noncoherent_rb(struct radv_cmd_buffer *cmd_buffer)
+  
+        if (!radv_image_is_l2_coherent(device, iview->image, &range)) {
+           cmd_buffer->state.rb_noncoherent_dirty = true;
+@@ -653,7 +654,7 @@ index 6abb751..af53c47 100644
+     }
+  }
+  
+-@@ -11075,6 +11448,15 @@ radv_cmd_buffer_begin_rendering(struct radv_cmd_buffer *cmd_buffer, const VkRend
++@@ -11075,6 +11449,15 @@ radv_cmd_buffer_begin_rendering(struct radv_cmd_buffer *cmd_buffer, const VkRend
+        VkImageLayout initial_layout = attachment_initial_layout(att_info);
+        if (initial_layout != color_att[i].layout) {
+           assert(!(pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT));
+@@ -669,7 +670,7 @@ index 6abb751..af53c47 100644
+           radv_handle_rendering_image_transition(cmd_buffer, color_att[i].iview, pRenderingInfo->layerCount,
+                                                  pRenderingInfo->viewMask, initial_layout, VK_IMAGE_LAYOUT_UNDEFINED,
+                                                  color_att[i].layout, VK_IMAGE_LAYOUT_UNDEFINED, NULL);
+-@@ -11203,6 +11585,16 @@ radv_cmd_buffer_begin_rendering(struct radv_cmd_buffer *cmd_buffer, const VkRend
++@@ -11203,6 +11586,16 @@ radv_cmd_buffer_begin_rendering(struct radv_cmd_buffer *cmd_buffer, const VkRend
+  
+        if (initial_depth_layout != ds_att.layout || initial_stencil_layout != ds_att.stencil_layout) {
+           assert(!(pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT));
+@@ -686,7 +687,7 @@ index 6abb751..af53c47 100644
+           radv_handle_rendering_image_transition(cmd_buffer, ds_att.iview, pRenderingInfo->layerCount,
+                                                  pRenderingInfo->viewMask, initial_depth_layout, initial_stencil_layout,
+                                                  ds_att.layout, ds_att.stencil_layout, sample_locs_info);
+-@@ -11339,6 +11731,34 @@ radv_cmd_buffer_begin_rendering(struct radv_cmd_buffer *cmd_buffer, const VkRend
++@@ -11339,6 +11732,34 @@ radv_cmd_buffer_begin_rendering(struct radv_cmd_buffer *cmd_buffer, const VkRend
+  
+     radv_emit_fb_mip_change_flush(cmd_buffer);
+  
+@@ -721,7 +722,7 @@ index 6abb751..af53c47 100644
+     const uint32_t minx = render->area.offset.x;
+     const uint32_t miny = render->area.offset.y;
+     const uint32_t maxx = minx + render->area.extent.width;
+-@@ -16125,7 +16545,7 @@ radv_init_depth_image_metadata(struct radv_cmd_buffer *cmd_buffer, struct radv_i
++@@ -16125,7 +16546,7 @@ radv_init_depth_image_metadata(struct radv_cmd_buffer *cmd_buffer, struct radv_i
+     cmd_buffer->state.flush_bits |= flush_bits;
+  }
+  
+@@ -730,7 +731,7 @@ index 6abb751..af53c47 100644
+  radv_handle_depth_image_transition(struct radv_cmd_buffer *cmd_buffer, struct radv_image *image,
+                                     VkImageLayout src_layout, VkImageLayout dst_layout, unsigned src_queue_mask,
+                                     unsigned dst_queue_mask, const VkImageSubresourceRange *range,
+-@@ -16135,23 +16555,30 @@ radv_handle_depth_image_transition(struct radv_cmd_buffer *cmd_buffer, struct ra
++@@ -16135,23 +16556,30 @@ radv_handle_depth_image_transition(struct radv_cmd_buffer *cmd_buffer, struct ra
+     const struct radv_physical_device *pdev = radv_device_physical(device);
+  
+     if (!radv_htile_enabled(image, range->baseMipLevel) && (pdev->info.gfx_level < GFX12 || !radv_image_has_hiz(image)))
+@@ -764,7 +765,7 @@ index 6abb751..af53c47 100644
+  }
+  
+  static uint32_t
+-@@ -16346,7 +16773,7 @@ radv_image_need_retile(const struct radv_image *image, VkImageLayout src_layout,
++@@ -16346,7 +16774,7 @@ radv_image_need_retile(const struct radv_image *image, VkImageLayout src_layout,
+  /**
+   * Handle color image transitions for DCC/FMASK/CMASK.
+   */
+@@ -773,7 +774,7 @@ index 6abb751..af53c47 100644
+  radv_handle_color_image_transition(struct radv_cmd_buffer *cmd_buffer, struct radv_image *image,
+                                     VkImageLayout src_layout, VkImageLayout dst_layout, unsigned src_queue_mask,
+                                     unsigned dst_queue_mask, const VkImageSubresourceRange *range)
+-@@ -16356,11 +16783,13 @@ radv_handle_color_image_transition(struct radv_cmd_buffer *cmd_buffer, struct ra
++@@ -16356,11 +16784,13 @@ radv_handle_color_image_transition(struct radv_cmd_buffer *cmd_buffer, struct ra
+     bool needs_fce = false, needs_fmask_decompress = false, needs_fmask_color_expand = false;
+  
+     if (!radv_image_has_cmask(image) && !radv_image_has_fmask(image) && !radv_dcc_enabled(image, range->baseMipLevel))
+@@ -789,7 +790,7 @@ index 6abb751..af53c47 100644
+     }
+  
+     if (radv_dcc_enabled(image, range->baseMipLevel)) {
+-@@ -16406,6 +16835,11 @@ radv_handle_color_image_transition(struct radv_cmd_buffer *cmd_buffer, struct ra
++@@ -16406,6 +16836,11 @@ radv_handle_color_image_transition(struct radv_cmd_buffer *cmd_buffer, struct ra
+           needs_fmask_color_expand = true;
+     }
+  
+@@ -801,7 +802,7 @@ index 6abb751..af53c47 100644
+     if (needs_dcc_decompress) {
+        radv_decompress_dcc(cmd_buffer, image, range);
+     } else if (needs_fmask_decompress) {
+-@@ -16429,6 +16863,8 @@ radv_handle_color_image_transition(struct radv_cmd_buffer *cmd_buffer, struct ra
++@@ -16429,6 +16864,8 @@ radv_handle_color_image_transition(struct radv_cmd_buffer *cmd_buffer, struct ra
+  
+     if (needs_dcc_retile)
+        radv_retile_dcc(cmd_buffer, image);
+@@ -810,7 +811,7 @@ index 6abb751..af53c47 100644
+  }
+  
+  static unsigned
+-@@ -16446,7 +16882,7 @@ radv_transition_queue_family_mask(struct radv_cmd_buffer *cmd_buffer, const stru
++@@ -16446,7 +16883,7 @@ radv_transition_queue_family_mask(struct radv_cmd_buffer *cmd_buffer, const stru
+     return radv_image_queue_family_mask(image, qf);
+  }
+  
+@@ -819,7 +820,7 @@ index 6abb751..af53c47 100644
+  radv_handle_image_transition(struct radv_cmd_buffer *cmd_buffer, struct radv_image *image, VkImageLayout src_layout,
+                               VkImageLayout dst_layout, uint32_t src_family_index, uint32_t dst_family_index,
+                               const VkImageSubresourceRange *range, const VkSampleLocationsInfoEXT *sample_locs)
+-@@ -16464,29 +16900,31 @@ radv_handle_image_transition(struct radv_cmd_buffer *cmd_buffer, struct radv_ima
++@@ -16464,29 +16901,31 @@ radv_handle_image_transition(struct radv_cmd_buffer *cmd_buffer, struct radv_ima
+  
+        if (cmd_buffer->qf == RADV_QUEUE_TRANSFER && (src_qf == RADV_QUEUE_GENERAL || dst_qf == RADV_QUEUE_GENERAL ||
+                                                      src_qf == RADV_QUEUE_COMPUTE || dst_qf == RADV_QUEUE_COMPUTE))
+@@ -858,7 +859,7 @@ index 6abb751..af53c47 100644
+  }
+  
+  void
+-@@ -16533,9 +16971,36 @@ radv_emit_cache_flush(struct radv_cmd_buffer *cmd_buffer, bool pws_defer_allowed
++@@ -16533,9 +16972,36 @@ radv_emit_cache_flush(struct radv_cmd_buffer *cmd_buffer, bool pws_defer_allowed
+     if (radv_device_fault_detection_enabled(device))
+        radv_cmd_buffer_trace_emit(cmd_buffer);
+  
+@@ -896,7 +897,7 @@ index 6abb751..af53c47 100644
+     /* Clear the caches that have been flushed to avoid syncing too much
+      * when there is some pending active queries.
+      */
+-@@ -16574,17 +17039,73 @@ radv_get_dst_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFla
++@@ -16574,17 +17040,73 @@ radv_get_dst_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFla
+     return radv_dst_access_flush(cmd_buffer, dst_stage_mask, dst_access_mask, dst3_flags, image, range);
+  }
+  
+@@ -970,7 +971,7 @@ index 6abb751..af53c47 100644
+  
+     if (cmd_buffer->state.render.active)
+        radv_mark_noncoherent_rb(cmd_buffer);
+-@@ -16592,39 +17113,213 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
++@@ -16592,39 +17114,304 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
+     radv_describe_barrier_start(cmd_buffer, reason);
+     radv_suspend_conditional_rendering(cmd_buffer);
+  
+@@ -1132,21 +1133,88 @@ index 6abb751..af53c47 100644
+  
+ +         if (radv_image_is_renderable(pdev, image)) {
+ +            only_non_renderable_images = false;
+-+            /* Placed-heap aliasing: a renderable target transitioning from UNDEFINED may
+-+             * reuse memory written by prior deferred shader/buffer/transfer GL2 lines
+-+             * or prior deferred CB/DB lines. */
+++            /* Transition from UNDEFINED/ZERO_INITIALIZED on tcc_rb_non_coherent GPUs:
+++             * - Aliased (placed-heap) images may reuse memory written by prior deferred
+++             *   CB, DB, or GL2 lines, so flush all dirty RB domains and GL2.
+++             * - Dedicated (!VK_IMAGE_CREATE_ALIAS_BIT) color/depth images cannot alias
+++             *   the opposite RB domain, and transitioning into their own attachment layout
+++             *   (or GENERAL under VK_KHR_unified_image_layouts with attachment-only dst)
+++             *   without compute metadata init (CMASK/FMASK/DCC or HTILE) is already
+++             *   CB/DB-coherent with prior renders to the same image. */
+ +            if ((barrier->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
+ +                 barrier->oldLayout == VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT) &&
+ +                pdev->info.tcc_rb_non_coherent) {
+-+               if (cmd_buffer->state.l2_wb_pending || cmd_buffer->state.l2_buf_wb_pending)
+-+                  src_flush_bits |= AC_BARRIER_WB_L2;
+-+               else if (!cmd_buffer->state.emitted_l2_wb && !cmd_buffer->state.needs_pre_rb_l2_wb)
+-+                  cmd_buffer->state.needs_pre_rb_l2_wb = true;
+-+               if (cmd_buffer->state.rb_color_dirty)
+-+                  src_flush_bits |= AC_BARRIER_SYNC_AND_INV_CB | AC_BARRIER_SYNC_AND_INV_CB_META | AC_BARRIER_INV_L2;
+-+               if (cmd_buffer->state.rb_depth_dirty)
+-+                  src_flush_bits |= AC_BARRIER_SYNC_AND_INV_DB | AC_BARRIER_INV_L2;
+-+               radv_cmd_buffer_need_pre_rb_flush(cmd_buffer, RADV_RB_DIRTY_ALL, 3);
+++               const bool aliased = (image->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT) != 0;
+++               const bool is_ds =
+++                  (image->vk.aspects & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0;
+++               const bool dst_is_color_att_only =
+++                  (barrier->dstAccessMask &
+++                   ~(VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT)) == 0 &&
+++                  (barrier->dstStageMask &
+++                   ~(VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT |
+++                     VK_PIPELINE_STAGE_2_NONE)) == 0;
+++               const bool dst_is_ds_att_only =
+++                  (barrier->dstAccessMask &
+++                   ~(VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+++                     VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT)) == 0 &&
+++                  (barrier->dstStageMask &
+++                   ~(VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+++                     VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT | VK_PIPELINE_STAGE_2_NONE)) == 0;
+++               const bool new_is_color_att =
+++                  barrier->newLayout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ||
+++                  barrier->newLayout == VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL ||
+++                  (barrier->newLayout == VK_IMAGE_LAYOUT_GENERAL && dst_is_color_att_only);
+++               const bool new_is_ds_att =
+++                  barrier->newLayout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL ||
+++                  barrier->newLayout == VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL ||
+++                  barrier->newLayout == VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL ||
+++                  barrier->newLayout == VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL ||
+++                  (barrier->newLayout == VK_IMAGE_LAYOUT_GENERAL && dst_is_ds_att_only);
+++               const bool needs_meta_init =
+++                  is_ds ? radv_htile_enabled(image, barrier->subresourceRange.baseMipLevel)
+++                        : (radv_image_has_cmask(image) || radv_image_has_fmask(image) ||
+++                           radv_dcc_enabled(image, barrier->subresourceRange.baseMipLevel));
+++               const bool non_att_transfer_dst =
+++                  !is_ds && !needs_meta_init &&
+++                  (barrier->newLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL ||
+++                   (barrier->newLayout == VK_IMAGE_LAYOUT_GENERAL &&
+++                    (barrier->dstAccessMask & ~VK_ACCESS_2_TRANSFER_WRITE_BIT) == 0)) &&
+++                  (image->vk.usage &
+++                   (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+++                    VK_IMAGE_USAGE_STORAGE_BIT)) == 0;
+++               const bool needs_l2_wb =
+++                  aliased || needs_meta_init ||
+++                  (image->vk.usage & (VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) != 0;
+++               if (needs_l2_wb) {
+++                  if (cmd_buffer->state.l2_wb_pending || cmd_buffer->state.l2_buf_wb_pending)
+++                     src_flush_bits |= AC_BARRIER_WB_L2;
+++                  else if (!cmd_buffer->state.emitted_l2_wb && !cmd_buffer->state.needs_pre_rb_l2_wb)
+++                     cmd_buffer->state.needs_pre_rb_l2_wb = true;
+++               }
+++               if (non_att_transfer_dst) {
+++                  /* Non-RT/DS sampled texture upload (e.g. NON_RT_DS pool): never aliases
+++                   * a depth or RT metadata surface, and CB-to-CB transfers are coherent;
+++                   * GL2 writeback above covers any prior compute/SDMA writes. */
+++               } else if (aliased) {
+++                  if (cmd_buffer->state.rb_color_dirty)
+++                     src_flush_bits |= AC_BARRIER_SYNC_AND_INV_CB | AC_BARRIER_SYNC_AND_INV_CB_META | AC_BARRIER_INV_L2;
+++                  if (cmd_buffer->state.rb_depth_dirty)
+++                     src_flush_bits |= AC_BARRIER_SYNC_AND_INV_DB | AC_BARRIER_INV_L2;
+++                  radv_cmd_buffer_need_pre_rb_flush(cmd_buffer, RADV_RB_DIRTY_ALL, 3);
+++               } else if (!is_ds) {
+++                  if (!new_is_color_att || needs_meta_init) {
+++                     if (cmd_buffer->state.rb_color_dirty)
+++                        src_flush_bits |=
+++                           AC_BARRIER_SYNC_AND_INV_CB | AC_BARRIER_SYNC_AND_INV_CB_META | AC_BARRIER_INV_L2;
+++                     radv_cmd_buffer_need_pre_rb_flush(cmd_buffer, RADV_RB_DIRTY_COLOR, 6);
+++                  }
+++               } else {
+++                  if (!new_is_ds_att || needs_meta_init) {
+++                     if (cmd_buffer->state.rb_depth_dirty)
+++                        src_flush_bits |= AC_BARRIER_SYNC_AND_INV_DB | AC_BARRIER_INV_L2;
+++                     radv_cmd_buffer_need_pre_rb_flush(cmd_buffer, RADV_RB_DIRTY_DEPTH, 6);
+++                  }
+++               }
+ +            }
+ +         }
+ +
+@@ -1161,23 +1229,47 @@ index 6abb751..af53c47 100644
+ +            const bool is_ds = (image->vk.aspects & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0;
+ +            const bool general_may_be_color =
+ +               barrier->oldLayout == VK_IMAGE_LAYOUT_GENERAL &&
+++               (image->vk.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0 &&
+ +               (barrier->srcAccessMask == 0 ||
+ +                (barrier->srcStageMask &
+ +                 (VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
+ +                  VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT)));
+ +            const bool general_may_be_ds =
+ +               barrier->oldLayout == VK_IMAGE_LAYOUT_GENERAL &&
+++               (image->vk.usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0 &&
+ +               (barrier->srcAccessMask == 0 ||
+ +                (barrier->srcStageMask &
+ +                 (VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+ +                  VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT |
+ +                  VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT)));
+-+            if (!is_ds &&
+++            const bool same_color_att =
+++               !is_ds && barrier->oldLayout == barrier->newLayout &&
+++               (barrier->newLayout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ||
+++                barrier->newLayout == VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL ||
+++                barrier->newLayout == VK_IMAGE_LAYOUT_GENERAL) &&
+++               (barrier->dstAccessMask &
+++                ~(VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT)) == 0 &&
+++               (barrier->dstStageMask &
+++                ~(VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT |
+++                  VK_PIPELINE_STAGE_2_NONE)) == 0;
+++            const bool same_ds_att =
+++               is_ds && barrier->oldLayout == barrier->newLayout &&
+++               (barrier->newLayout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL ||
+++                barrier->newLayout == VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL ||
+++                barrier->newLayout == VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL ||
+++                barrier->newLayout == VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL ||
+++                barrier->newLayout == VK_IMAGE_LAYOUT_GENERAL) &&
+++               (barrier->dstAccessMask &
+++                ~(VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT)) == 0 &&
+++               (barrier->dstStageMask &
+++                ~(VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+++                  VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT | VK_PIPELINE_STAGE_2_NONE)) == 0;
+++            if (!is_ds && !same_color_att &&
+ +                (barrier->oldLayout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ||
+ +                 barrier->oldLayout == VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL || general_may_be_color) &&
+ +                !(img_src_flush & AC_BARRIER_SYNC_AND_INV_CB)) {
+ +               radv_cmd_buffer_need_pre_rb_flush(cmd_buffer, RADV_RB_DIRTY_COLOR, 4);
+-+            } else if (is_ds &&
+++            } else if (is_ds && !same_ds_att &&
+ +                       (barrier->oldLayout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL ||
+ +                        barrier->oldLayout == VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL ||
+ +                        barrier->oldLayout == VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL ||
+@@ -1196,7 +1288,7 @@ index 6abb751..af53c47 100644
+        }
+  
+        has_image_transitions |= dep_info->imageMemoryBarrierCount > 0;
+-@@ -16632,6 +17327,10 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
++@@ -16632,6 +17419,10 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
+        const VkMemoryRangeBarriersInfoKHR *mem_barriers_info =
+           vk_find_struct_const(dep_info->pNext, MEMORY_RANGE_BARRIERS_INFO_KHR);
+        if (mem_barriers_info) {
+@@ -1207,7 +1299,7 @@ index 6abb751..af53c47 100644
+           for (uint32_t i = 0; i < mem_barriers_info->memoryRangeBarrierCount; i++) {
+              const VkMemoryRangeBarrierKHR *barrier = &mem_barriers_info->pMemoryRangeBarriers[i];
+  
+-@@ -16639,21 +17338,42 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
++@@ -16639,21 +17430,42 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
+              src_flush_bits |= radv_get_src_access_flush(cmd_buffer, barrier->srcStageMask, barrier->srcAccessMask, NULL,
+                                                          NULL, barrier->pNext);
+              dst_stage_mask |= barrier->dstStageMask;
+@@ -1253,7 +1345,7 @@ index 6abb751..af53c47 100644
+  
+     bool inside_meta_op = cmd_buffer->state.meta.inside_meta_op;
+     if (!inside_meta_op)
+-@@ -16702,8 +17422,47 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
++@@ -16702,8 +17514,47 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
+              dst_stencil_layout = vk_image_layout_stencil_only(dep_info->pImageMemoryBarriers[i].newLayout);
+           }
+  
+@@ -1303,7 +1395,7 @@ index 6abb751..af53c47 100644
+        }
+     }
+  
+-@@ -16718,7 +17477,8 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
++@@ -16718,7 +17569,8 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
+         * so we can't rely on it fow now.
+         */
+        radv_sdma_emit_nop(device, cs);
+@@ -1313,7 +1405,7 @@ index 6abb751..af53c47 100644
+        dst_flush_bits |= AC_BARRIER_SYNC_CP_DMA;
+     }
+  
+-@@ -16840,6 +17600,8 @@ radv_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount, const Vk
++@@ -16840,6 +17692,8 @@ radv_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount, const Vk
+     if (cmd_buffer->qf == RADV_QUEUE_VIDEO_DEC || cmd_buffer->qf == RADV_QUEUE_VIDEO_ENC)
+        return;
+  

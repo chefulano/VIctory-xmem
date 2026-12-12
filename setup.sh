@@ -13,7 +13,7 @@ MESA=(https://gitlab.freedesktop.org/mesa/mesa.git mesa-26.3.1)
 # the hash of the Mesa version and the patch's parts that reach a compiled
 # shader. step_mesa stops when the hash no longer matches: give a new id (any
 # 40 hex digits) with the hash it prints, and the pipelines are made again.
-RADV_BUILD_ID=(94a2da49204f9423889fc7107d8d604091e2688e b9ff86045cb41bb1)
+RADV_BUILD_ID=(f48b5c0d2a13e9765f0b42d8c9e5137a02f6b9d4 01b6833579ba5891)
 VKD3D=(https://github.com/HansKristian-Work/vkd3d-proton 71cae091b06571e51446cf2a937f0b04c237c04d)
 WINE=(https://gitlab.winehq.org/wine/wine.git)
 XWIN=(https://github.com/Jake-Shadle/xwin/releases/download/0.10.0/xwin-0.10.0-x86_64-unknown-linux-musl.tar.gz d870eb4b2f390878af6da1ccd3cf321d22fcb72720984853b4be732ae597fc88)
@@ -23,6 +23,7 @@ D3DCOMPILER=(https://raw.githubusercontent.com/mozilla/fxc2/9aba9b11079303d5577e
 FSR4=(https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/v2.4.0/Kits/FidelityFX/signedbin/amd_fidelityfx_upscaler_dx12.dll aad4fccccb29084a655f9a4f9f613bd22c8c03fb4a0f8840148cc6543b4ccace)
 FSR4_FG=(https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/v2.4.0/Kits/FidelityFX/signedbin/amd_fidelityfx_framegeneration_dx12.dll e6843252f58b0341a0d80f6a20bc0d840643ee95bc48c22cac08745344577bb6)
 FSR4_DRIVER=(https://loathingKernel.github.io/proton-upscalers/amdxcffx64_v4.1.1_398EA93C15D554EFB7ECE1F4CD057554.xz 4e7dc37aebea3a90e3d3cc43e24cb2b54176b2535315f20dbe63b3b7cfc56b1e)
+XESS=(https://raw.githubusercontent.com/intel/xess/v3.0.2/bin/libxess.dll 251659dd84a3e84de67c886a4186e01f3eca49b00641906fe38bb6b807e5d5b7)
 
 logged() {
   local log=$deps/$1.log
@@ -82,6 +83,85 @@ source_of() {
   echo "$stamp" > "$dir/.git/um-stamp"
 }
 
+# Check whether a file is a 32-bit ELF shared object (byte 4 of an ELF header
+# is its class: 01 for 32-bit, 02 for 64-bit).
+is_elf32() {
+  [ -r "$1" ] && [ "$(od -An -tx1 -j4 -N1 "$1" 2>/dev/null | tr -d '[:space:]')" = "01" ]
+}
+
+# A 32-bit library in standard 32-bit library dirs, LD_LIBRARY_PATH, or ldconfig.
+has_lib32() {
+  local lib=$1 d f
+  for f in "/usr/lib/$lib" "/usr/lib32/$lib" "/usr/lib/i386-linux-gnu/$lib" "/lib/$lib" "/lib32/$lib"; do
+    if is_elf32 "$f"; then return 0; fi
+  done
+  if [ -n "${LD_LIBRARY_PATH:-}" ]; then
+    local IFS=:
+    for d in $LD_LIBRARY_PATH; do
+      [ -n "$d" ] && is_elf32 "$d/$lib" && return 0
+    done
+  fi
+  if command -v ldconfig >/dev/null 2>&1; then
+    while IFS= read -r f; do
+      is_elf32 "$f" && return 0
+    done < <(ldconfig -p 2>/dev/null | awk -v l="$lib" '$1 == l { print $NF }')
+  fi
+  return 1
+}
+
+# Old WoW64 Wine ships a 32-bit ntdll.so and runs on the host's 32-bit
+# libraries. New WoW64 (WINEARCH=wow64 or a 64-bit-only Wine) needs no 32-bit
+# host libraries. Sets OLD_WOW64_NTDLL when detected.
+OLD_WOW64_NTDLL=
+old_wow64() {
+  OLD_WOW64_NTDLL=
+  if [ "${WINEARCH:-}" = wow64 ]; then return 1; fi
+  local root pat bin match
+  if [ -n "${PROTON_DIR:-}" ]; then
+    root=$PROTON_DIR/files
+  else
+    bin=$WINE_BIN
+    if [[ "$bin" != */* ]]; then
+      bin=$(command -v "$bin" 2>/dev/null || true)
+    fi
+    [ -n "$bin" ] || return 1
+    root=$(dirname "$(dirname "$(readlink -f "$bin")")")
+  fi
+  for pat in lib lib32 lib64 lib/i386-linux-gnu; do
+    for match in "$root/$pat/wine/i386-unix/ntdll.so" "$root/$pat"/*/wine/i386-unix/ntdll.so; do
+      if [ -e "$match" ]; then
+        OLD_WOW64_NTDLL=$match
+        return 0
+      fi
+    done
+  done
+  return 1
+}
+
+# Verify 32-bit glibc and FreeType before old-WoW64 wineboot creates a fresh
+# prefix. Scoped to step_prefix so build-only steps (sdk/mesa/victory) inside
+# 64-bit containers are never blocked.
+check_prefix_lib32() {
+  if [ "${VICTORY_SKIP_LIB32_CHECK:-0}" = 1 ]; then
+    echo "note: skipping 32-bit Wine prefix library check (VICTORY_SKIP_LIB32_CHECK=1)"
+    return 0
+  fi
+  if ! old_wow64; then return 0; fi
+  local lib32=()
+  has_lib32 libc.so.6 || lib32+=("32-bit glibc")
+  has_lib32 libfreetype.so.6 || lib32+=("32-bit FreeType")
+  if (( ${#lib32[@]} )); then
+    echo "install first, before the prefix is made: ${lib32[*]}" >&2
+    echo "  detected old-WoW64 runtime: ${PROTON_DIR:-$WINE_BIN} ($OLD_WOW64_NTDLL)" >&2
+    echo "  without 32-bit glibc/FreeType, wineboot fails or writes broken CaptionHeight=5434094 metrics" >&2
+    echo "  Fedora/Nobara:   glibc.i686 freetype.i686" >&2
+    echo "  Debian/Ubuntu:   libc6:i386 libfreetype6:i386 (after dpkg --add-architecture i386)" >&2
+    echo "  Arch/CachyOS:    lib32-glibc lib32-freetype2 (multilib)" >&2
+    echo "  alternatives:    run './setup.sh prefix' on the host (outside a 64-bit container), set WINEARCH=wow64, or override with VICTORY_SKIP_LIB32_CHECK=1" >&2
+    exit 1
+  fi
+}
+
 step_tools() {
   local missing=() pc=() need_mesa_deps=0 step rustup_init=0
   if ! command -v rustup >/dev/null; then
@@ -91,14 +171,27 @@ step_tools() {
       missing+=(rustup)
     fi
   fi
-  for t in git curl unzip tar xz python3 pkg-config ninja glslangValidator clang-cl lld-link llvm-lib x86_64-w64-mingw32-gcc x86_64-w64-mingw32-g++ x86_64-w64-mingw32-strip widl cargo make flex bison systemd-run unshare; do
+  for t in git curl unzip tar xz python3 pkg-config ninja glslangValidator clang-cl lld-link llvm-lib x86_64-w64-mingw32-gcc x86_64-w64-mingw32-g++ x86_64-w64-mingw32-strip cargo make flex bison systemd-run unshare; do
     if [ "$t" = cargo ] && (( rustup_init )); then continue; fi
+    if [ "$t" = clang-cl ]; then
+      find_clang_cl >/dev/null || missing+=("$t")
+      continue
+    fi
     command -v "$t" >/dev/null || missing+=("$t")
   done
+  # match the pinned vkd3d-proton Meson tool names
+  if ! command -v widl >/dev/null && ! command -v widl-stable >/dev/null &&
+     ! command -v x86_64-w64-mingw32-widl >/dev/null; then
+    missing+=(widl)
+  fi
   if [ -z "${PROTON_DIR:-}" ]; then
     command -v wine >/dev/null || missing+=(wine)
   fi
-  if (( ${#missing[@]} )); then echo "install first: ${missing[*]}"; fi
+  if (( ${#missing[@]} )); then
+    echo "install first: ${missing[*]}"
+    echo "These are executable names, not necessarily package names."
+    echo "  WIDL: Fedora/Nobara: mingw-w64-tools; Debian/Ubuntu: wine64-tools or mingw-w64-tools"
+  fi
   if (( rustup_init )); then
     echo "rustup is installed but not set up: run rustup-init once (Fedora's rustup package installs rustup-init), then open a new shell or put ~/.cargo/bin on PATH"
   fi
@@ -115,8 +208,17 @@ step_tools() {
     done
     if (( ${#pc[@]} )); then
       echo "install first: ${pc[*]}"
+      local installed
+      for p in "${pc[@]}"; do
+        if installed=$(pkg-config --modversion "${p%% *}" 2>/dev/null); then
+          echo "  $p (installed: $installed; does not satisfy requirement)"
+        else
+          echo "  $p (not found by pkg-config)"
+        fi
+      done
+      echo "For outdated dependencies, use a newer build environment (e.g. Fedora Distrobox)."
       echo "  Fedora/Nobara:   libdrm-devel libxcb-devel libX11-devel libXrandr-devel libxshmfence-devel wayland-devel wayland-protocols-devel"
-      echo "  Debian/Ubuntu:   libdrm-dev libxcb1-dev libx11-dev libx11-xcb-dev libxrandr-dev libxshmfence-dev libwayland-dev wayland-protocols"
+      echo "  Debian/Ubuntu:   libdrm-dev libxcb1-dev libxcb-randr0-dev libxcb-dri3-dev libxcb-present-dev libxcb-shm0-dev libxcb-sync-dev libxcb-xfixes0-dev libx11-dev libx11-xcb-dev libxrandr-dev libxshmfence-dev libwayland-dev wayland-protocols"
       echo "  Arch/CachyOS:    libdrm libxcb libx11 libxrandr libxshmfence wayland wayland-protocols"
       exit 1
     fi
@@ -127,14 +229,7 @@ step_tools() {
   fi
 }
 
-step_sdk() {
-  if [ -d "$deps/msvc/VC" ]; then return; fi
-  fetch "${XWIN[@]}" "$deps/xwin.tar.gz"
-  tar -xzf "$deps/xwin.tar.gz" -C "$deps" --strip-components 1 --wildcards '*/xwin'
-  echo "fetching the windows sdk"
-  "$deps/xwin" --accept-license --cache-dir "$deps/xwin-cache" splat --use-winsysroot-style --preserve-ms-arch-notation --output "$deps/msvc"
-  rm -rf "$deps/xwin-cache" "$deps/xwin.tar.gz" "$deps/xwin"
-}
+source "$root/tools/sdk.sh"
 
 step_dlls() {
   if [ ! -f "$deps/dxc/dxil.dll" ]; then
@@ -161,7 +256,9 @@ radv_compiler() {
       --src-prefix=a/ --dst-prefix=b/ -U3 --diff-algorithm=myers --indent-heuristic \
       HEAD -- . ':!src/amd/vulkan/winsys' ':!src/amd/vulkan/radv_device_memory.c' \
       ':!src/amd/vulkan/radv_radeon_winsys.h' ':!src/amd/vulkan/radv_um.h' \
-      ':!src/amd/vulkan/radv_cmd_buffer.c' ':!src/amd/vulkan/radv_cmd_buffer.h'
+      ':!src/amd/vulkan/radv_cmd_buffer.c' ':!src/amd/vulkan/radv_cmd_buffer.h' \
+      ':!src/amd/vulkan/meta/radv_meta_buffer.c' ':!src/amd/vulkan/radv_query.c' \
+      ':!src/amd/vulkan/radv_queue.c'
   } | sha256sum | cut -c1-16
 }
 
@@ -178,11 +275,15 @@ step_mesa() {
     logged mesa meson setup "$b" "$deps/mesa" --prefix "$deps/mesa-inst" --buildtype release -Db_ndebug=true \
       -Dvulkan-drivers=amd -Dgallium-drivers= -Dplatforms=x11,wayland -Dllvm=disabled \
       -Dgles1=disabled -Dgles2=disabled -Dopengl=false -Dgbm=disabled -Dglx=disabled -Degl=disabled \
-      -Dvideo-codecs= -Dvulkan-layers= -Dtools=
+      -Dvideo-codecs= -Dvulkan-layers= -Dtools= -Dvalgrind=disabled
   fi
-  logged mesa meson configure "$b" -Dradv-build-id="${RADV_BUILD_ID[0]}"
+  # Release builds do not need optional Valgrind instrumentation; reset stale build caches too.
+  logged mesa meson configure "$b" --prefix "$deps/mesa-inst" -Dradv-build-id="${RADV_BUILD_ID[0]}" -Dvalgrind=disabled
   echo "building mesa"
   logged mesa meson install -C "$b"
+  if [ -f "$deps/mesa/.git/um-stamp" ]; then
+    cp -f "$deps/mesa/.git/um-stamp" "$deps/mesa-inst/.um-stamp"
+  fi
 }
 
 step_vkd3d() {
@@ -242,6 +343,7 @@ step_wine() {
 
 step_prefix() {
   if [ ! -f "$WINEPREFIX/system.reg" ]; then
+    check_prefix_lib32
     echo "creating the prefix (runtime: ${PROTON_DIR:-$WINE_BIN})"
     mkdir -p "$state"
     WINEDLLOVERRIDES='mscoree,mshtml=d;winemenubuilder.exe=d' WINESERVER="$WINESERVER_BIN" "$WINE_BIN" wineboot -u
@@ -262,8 +364,13 @@ step_fsr4() {
   local bridge=
   if [ -f "${PROTON_DIR:-}/files/lib/wine/x86_64-windows/amdxc64.dll" ]; then bridge=$PROTON_DIR/files/lib/wine/x86_64-windows/amdxc64.dll; fi
   local proton
+  local -a sys_ge steam_protons
+  mapfile -t sys_ge < <(printf '%s\n' \
+    /usr/share/steam/compatibilitytools.d/proton-ge-custom* \
+    /usr/share/steam/compatibilitytools.d/GE-Proton* | sort -rV)
+  mapfile -t steam_protons < <(printf '%s\n' "$HOME"/.local/share/Steam/steamapps/common/Proton* | sort -rV)
   # The Proton env.sh found first: it may be none of Steam's own.
-  for proton in "$PROTON_DIR" "$HOME/.local/share/Steam/steamapps/common/Proton - Experimental" "$HOME"/.local/share/Steam/steamapps/common/Proton*; do
+  for proton in "$PROTON_DIR" "${sys_ge[@]}" "$HOME/.local/share/Steam/steamapps/common/Proton - Experimental" "$HOME/.local/share/Steam/steamapps/common/Proton Hotfix" "${steam_protons[@]}"; do
     if [ -n "$bridge" ]; then break; fi
     if [ -f "$proton/files/lib/wine/x86_64-windows/amdxc64.dll" ]; then bridge=$proton/files/lib/wine/x86_64-windows/amdxc64.dll; fi
   done
@@ -281,13 +388,17 @@ step_fsr4() {
   if [ -d "$sys" ]; then install -m 644 "$deps/fsr4/system32"/*.dll "$sys/"; fi
 }
 
+step_xess() {
+  fetch "${XESS[@]}" "$deps/xess/libxess.dll"
+}
+
 mkdir -p "$deps"
 export PATH=$deps/venv/bin:$PATH
 if (( $# == 0 )); then set -- sdk dlls mesa vkd3d wine prefix victory; fi
 step_tools "$@"
 for step in "$@"; do
   case "$step" in
-    sdk|dlls|mesa|vkd3d|wine|prefix|victory|fsr4) "step_$step";;
-    *) echo "usage: setup.sh [sdk|dlls|mesa|vkd3d|wine|prefix|victory|fsr4]..."; exit 1;;
+    sdk|dlls|mesa|vkd3d|wine|prefix|victory|fsr4|xess) "step_$step";;
+    *) echo "usage: setup.sh [sdk|dlls|mesa|vkd3d|wine|prefix|victory|fsr4|xess]..."; exit 1;;
   esac
 done

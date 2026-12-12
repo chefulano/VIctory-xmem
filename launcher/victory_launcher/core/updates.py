@@ -36,6 +36,8 @@ class UpdateStatus:
     remote_branch: str = ""
     message: str = ""
     checked_at_utc: str = ""
+    return_branch: str = ""
+    commits_behind_branch: int = 0
 
     @property
     def local_short(self) -> str:
@@ -84,6 +86,8 @@ def classify_update_check(
     ls_remote_ok: bool,
     ls_remote_error: str = "",
     remote_is_ancestor_of_local: bool = False,
+    return_branch: str = "",
+    commits_behind_branch: int = 0,
     checked_at: datetime | None = None,
 ) -> UpdateStatus:
     """Classify the update state from pure git query outputs."""
@@ -163,6 +167,8 @@ def classify_update_check(
             remote_branch=remote_branch,
             message=f"Up to date ({local_clean[:7]}) with {tracking_ref}.",
             checked_at_utc=ts,
+            return_branch=return_branch,
+            commits_behind_branch=commits_behind_branch,
         )
 
     if remote_is_ancestor_of_local:
@@ -176,8 +182,13 @@ def classify_update_check(
             remote_branch=remote_branch,
             message=f"Local branch is ahead of {tracking_ref} ({local_clean[:7]} vs {remote_clean[:7]}).",
             checked_at_utc=ts,
+            return_branch=return_branch,
+            commits_behind_branch=commits_behind_branch,
         )
 
+    rollback_note = ""
+    if not local_branch and return_branch:
+        rollback_note = f" · reverted from {return_branch}"
     return UpdateStatus(
         state=UpdateState.UPDATE_AVAILABLE,
         local_sha=local_clean,
@@ -187,9 +198,11 @@ def classify_update_check(
         remote_name=remote_name,
         remote_branch=remote_branch,
         message=(
-            f"Update available on {tracking_ref} ({local_clean[:7]} → {remote_clean[:7]})."
+            f"Update available on {tracking_ref} ({local_clean[:7]} → {remote_clean[:7]}{rollback_note})."
         ),
         checked_at_utc=ts,
+        return_branch=return_branch,
+        commits_behind_branch=commits_behind_branch,
     )
 
 
@@ -211,3 +224,21 @@ def can_safely_fast_forward(git_status_porcelain: str) -> tuple[bool, str]:
             "Commit or stash your changes before pulling.",
         )
     return True, "Working tree is clean for fast-forward pull (run.conf will not be touched)."
+
+
+def should_recheck_updates_after_scope_change(prev_scopes: list[str], curr_scopes: list[str]) -> bool:
+    """Return True when an externally tracked game/warm scope just finished exiting."""
+    return bool(prev_scopes) and not curr_scopes
+
+
+def diagnostic_update_warning(status: UpdateStatus | None) -> str:
+    """Return a prominent warning when creating a diagnostic report behind upstream."""
+    if status is None or status.state is not UpdateState.UPDATE_AVAILABLE:
+        return ""
+    local = status.local_short or "current"
+    remote = status.remote_short or "latest"
+    ref = status.tracking_ref or "origin/main"
+    return (
+        f"Your checkout ({local}) is behind {ref} ({remote}). "
+        "This issue may already be fixed — consider updating and retesting before reporting."
+    )

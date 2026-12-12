@@ -24,6 +24,8 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
+mod staging_pool;
+
 /// What the card is given for a stretch of title memory: the title's own
 /// memory, placed (`crate::inplace`); zeros where that cannot be
 /// ([`Shadow::hole`]); or a copy with two sides for the programs that find
@@ -337,19 +339,27 @@ fn wide(jobs: Vec<Job>) {
         }
         return;
     }
+    struct Done {
+        left: std::sync::atomic::AtomicUsize,
+        lock: Mutex<()>,
+        cv: std::sync::Condvar,
+    }
     let workers = workers();
     let _wide = crate::timeline::span("work spread over threads");
-    let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
+    let done = Arc::new(Done {
+        left: std::sync::atomic::AtomicUsize::new(jobs.len()),
+        lock: Mutex::new(()),
+        cv: std::sync::Condvar::new(),
+    });
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
         for job in jobs {
-            let left = left.clone();
+            let done = done.clone();
             queue.push_back(Box::new(move || {
                 job();
-                let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-                *n -= 1;
-                if *n == 0 {
-                    left.1.notify_all();
+                if done.left.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    let _g = done.lock.lock().unwrap_or_else(|e| e.into_inner());
+                    done.cv.notify_all();
                 }
             }));
         }
@@ -366,9 +376,22 @@ fn wide(jobs: Vec<Job>) {
             None => break,
         }
     }
-    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-    while *n > 0 {
-        n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
+    if done.left.load(Ordering::Acquire) > 0 {
+        // Short bounded spin avoids yielding `victory-submit`'s CPU core and
+        // paying a multi-millisecond OS runqueue wake penalty for sub-100 us
+        // parallel refreshes.
+        let spin = crate::clock::Instant::now();
+        while done.left.load(Ordering::Acquire) > 0
+            && spin.elapsed() < std::time::Duration::from_micros(100)
+        {
+            std::hint::spin_loop();
+        }
+        if done.left.load(Ordering::Acquire) > 0 {
+            let mut g = done.lock.lock().unwrap_or_else(|e| e.into_inner());
+            while done.left.load(Ordering::Acquire) > 0 {
+                g = done.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+            }
+        }
     }
 }
 
@@ -763,11 +786,20 @@ impl Drop for Shadow {
         }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
-        if let Some(card) = self.card.as_ref().filter(|card| card.on_card) {
+        if let Some(card) = self.card.take().filter(|card| card.on_card) {
             CARD_SIDE_BYTES[usize::from(self.window)].fetch_sub(card.size, Ordering::Relaxed);
             CARD_RESERVED.fetch_sub(card.size, Ordering::Relaxed);
+            // The final Arc has gone, including refreshes and card plans.
+            // A separately retained COM resource must not be reused.
+            if !self.window {
+                staging_pool::give(card.staging, self.data, card.size);
+            }
         }
     }
+}
+
+pub(crate) fn trim_staging_pool() {
+    staging_pool::trim();
 }
 
 #[cfg(test)]
@@ -1938,7 +1970,11 @@ fn two_sided(start: u64, len: u64, by_address: bool) -> Option<Arc<Shadow>> {
     let room = host
         .video_memory()
         .is_none_or(|[budget, used, ..]| used + size < budget / 100 * 97);
-    let (staging, data) = host.shared_buffer(size)?;
+    let (staging, data) = if !by_address && room {
+        staging_pool::take(size).or_else(|| host.shared_buffer(size))?
+    } else {
+        host.shared_buffer(size)?
+    };
     let on_card = if room {
         reserve_card(&CARD_RESERVED, size, most, || host.uav_buffer(size))
     } else {

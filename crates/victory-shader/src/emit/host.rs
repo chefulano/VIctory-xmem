@@ -571,6 +571,17 @@ impl Host {
         ms: &[u8],
         ps: &[u8],
     ) -> Result<ID3D12PipelineState, String> {
+        self.mesh_pipeline_with_samples(root, ms, ps, 1, u32::MAX)
+    }
+
+    pub(crate) fn mesh_pipeline_with_samples(
+        &self,
+        root: &ID3D12RootSignature,
+        ms: &[u8],
+        ps: &[u8],
+        sample_count: u32,
+        sample_mask: u32,
+    ) -> Result<ID3D12PipelineState, String> {
         /// A stream subobject: its type, then its description, pointer-aligned.
         #[repr(C, align(8))]
         struct Sub<T>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, T);
@@ -622,7 +633,7 @@ impl Host {
             ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, code(ms)),
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, code(ps)),
             blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, blend),
-            mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, u32::MAX),
+            mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, sample_mask),
             raster: Sub(
                 D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER,
                 D3D12_RASTERIZER_DESC {
@@ -644,7 +655,7 @@ impl Host {
             samples: Sub(
                 D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC,
                 DXGI_SAMPLE_DESC {
-                    Count: 1,
+                    Count: sample_count,
                     Quality: 0,
                 },
             ),
@@ -796,6 +807,16 @@ impl Host {
         pso: &ID3D12PipelineState,
         d: &Draw,
     ) -> Result<Vec<[f32; 4]>, String> {
+        self.draw_samples(root, pso, d, 1)
+    }
+
+    pub(crate) fn draw_samples(
+        &self,
+        root: &ID3D12RootSignature,
+        pso: &ID3D12PipelineState,
+        d: &Draw,
+        sample_count: u32,
+    ) -> Result<Vec<[f32; 4]>, String> {
         let dev = &self.device;
         let (w, h) = d.size;
         // SAFETY: D3D12 calls with descriptions that outlive them; resources
@@ -860,9 +881,11 @@ impl Host {
                 .map_err(err)?;
                 r.ok_or_else(|| "no resource".to_string())
             };
+            let mut target_desc = tex_desc(w, h, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+            target_desc.SampleDesc.Count = sample_count;
             let target = make(
                 D3D12_HEAP_TYPE_DEFAULT,
-                &tex_desc(w, h, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET),
+                &target_desc,
                 D3D12_RESOURCE_STATE_RENDER_TARGET,
                 Some(&D3D12_CLEAR_VALUE {
                     Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
@@ -878,6 +901,17 @@ impl Host {
                 .map_err(err)?;
             let rtv = rtv_heap.GetCPUDescriptorHandleForHeapStart();
             dev.CreateRenderTargetView(&target, None, rtv);
+            let resolved = if sample_count > 1 {
+                list.ClearRenderTargetView(rtv, &[0.0; 4], None);
+                Some(make(
+                    D3D12_HEAP_TYPE_DEFAULT,
+                    &tex_desc(w, h, D3D12_RESOURCE_FLAG_NONE),
+                    D3D12_RESOURCE_STATE_RESOLVE_DEST,
+                    None,
+                )?)
+            } else {
+                None
+            };
             let views: ID3D12DescriptorHeap = dev
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -1038,11 +1072,27 @@ impl Host {
             } else {
                 list.DrawInstanced(3, 1, 0, 0);
             }
-            list.ResourceBarrier(&[transition(
-                &target,
-                D3D12_RESOURCE_STATE_RENDER_TARGET,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-            )]);
+            let copy_source = if let Some(resolved) = &resolved {
+                list.ResourceBarrier(&[transition(
+                    &target,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    D3D12_RESOURCE_STATE_RESOLVE_SOURCE,
+                )]);
+                list.ResolveSubresource(resolved, 0, &target, 0, DXGI_FORMAT_R32G32B32A32_FLOAT);
+                list.ResourceBarrier(&[transition(
+                    resolved,
+                    D3D12_RESOURCE_STATE_RESOLVE_DEST,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                resolved
+            } else {
+                list.ResourceBarrier(&[transition(
+                    &target,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                &target
+            };
             let pitch = (w as usize * 16).next_multiple_of(256);
             let readback = make(
                 D3D12_HEAP_TYPE_READBACK,
@@ -1067,7 +1117,7 @@ impl Host {
                 },
             };
             let src = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(&target),
+                pResource: std::mem::transmute_copy(copy_source),
                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                     SubresourceIndex: 0,
@@ -1133,6 +1183,8 @@ fn transition(
 pub enum View<'a> {
     /// An RGBA32F texture SRV (width, height, texels).
     Texture(u32, u32, &'a [[f32; 4]]),
+    /// A mipmapped RGBA32F 2D texture SRV (width, height, mip count, texels in mip order).
+    TextureMips(u32, u32, u16, &'a [[f32; 4]]),
     /// An RGBA32F cube SRV (face size, mip count, texels in D3D subresource order).
     Cube(u32, u16, &'a [[f32; 4]]),
     /// A raw buffer UAV of this many dwords, zeroed.
@@ -1327,9 +1379,10 @@ impl Host {
                         };
                         dev.CreateShaderResourceView(None, Some(&desc), at);
                     }
-                    View::Texture(..) | View::Cube(..) => {
+                    View::Texture(..) | View::TextureMips(..) | View::Cube(..) => {
                         let (w, h, mut texels, faces, mips) = match *v {
                             View::Texture(w, h, t) => (w, h, t, 1, 1),
+                            View::TextureMips(w, h, mips, t) => (w, h, t, 1, mips),
                             View::Cube(n, mips, t) => (n, n, t, 6, mips),
                             _ => unreachable!(),
                         };

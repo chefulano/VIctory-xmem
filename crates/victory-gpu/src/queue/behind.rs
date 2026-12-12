@@ -58,6 +58,7 @@ pub(super) trait Work: Send {
     type Ask;
     fn ask(&self) -> Option<Self::Ask>;
     fn met(ask: &Self::Ask) -> bool;
+    fn has_ask(&self)->bool {self.ask().is_some()}
     /// Whether it is a present: everything before it goes first, met or not.
     fn shows(&self) -> bool;
     /// Whether it is a submission.
@@ -114,9 +115,14 @@ pub(super) trait Work: Send {
     }
     /// Right after a submission, before anything else in the line goes.
     fn submitted(_units: usize) {}
-    /// After each look at the line; true asks for another call within a millisecond.
+    /// After each look at the line; true asks for another call before sleeping indefinitely.
     fn idle() -> bool {
         false
+    }
+    /// How long `Lane::serve` may sleep before re-checking [`Work::idle`] when
+    /// the queue is empty and `idle()` returned true. Defaults to 1 ms.
+    fn idle_wait() -> Option<Duration> {
+        Some(Duration::from_millis(1))
     }
 }
 
@@ -236,16 +242,22 @@ impl<W: Work> Lane<W> {
     /// Adds `what` if `queue` has anything in the line or being done (or
     /// `always`); else does `now`, with nothing of the queue's able to come
     /// in between.
-    pub(super) fn push_behind(&self, queue: usize, always: bool, what: W, now: impl FnOnce()) {
+    #[cfg(test)]
+    pub(super) fn push_behind(&self,queue:usize,always:bool,what:W,now:impl FnOnce()){
+        self.push_behind_lazy(queue,always,||what,now);
+    }
+
+    fn push_behind_lazy(&self, queue: usize, always: bool, what: impl FnOnce()->W, now: impl FnOnce()) {
         let mut state = self.lock();
         if always || state.running.contains(&queue) || state.items.iter().any(|e| e.queue == queue) {
-            Self::put(&mut state, queue, what, 0);
+            Self::put(&mut state, queue, what(), 0);
         } else {
             now();
         }
+        let wake=state.asked==state.served;
         state.asked += 1;
         drop(state);
-        self.work.notify_one();
+        if wake {self.work.notify_one();}
     }
 
     /// Has the line looked at: something an entry stands at may have moved.
@@ -254,6 +266,14 @@ impl<W: Work> Lane<W> {
         if state.items.is_empty() {
             return;
         }
+        state.asked += 1;
+        drop(state);
+        self.work.notify_one();
+    }
+
+    /// Wakes `serve` even when `items` is empty (for `Work::idle` deadline changes).
+    pub(super) fn wake_idle(&self) {
+        let mut state = self.lock();
         state.asked += 1;
         drop(state);
         self.work.notify_one();
@@ -302,12 +322,29 @@ impl<W: Work> Lane<W> {
     /// Looks at the line for as long as the process runs.
     fn serve(&self) -> ! {
         let mut idling = false;
+        let mut idle_wait: Option<Duration> = None;
         loop {
             let (asked, limit) = {
                 let mut state = self.lock();
                 while state.asked == state.served {
-                    if state.items.is_empty() && !idling {
-                        state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
+                    if state.items.is_empty() {
+                        if !idling {
+                            state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
+                        } else if let Some(wait) = idle_wait {
+                            if wait.is_zero() {
+                                break;
+                            }
+                            let (back, out) = self
+                                .work
+                                .wait_timeout(state, wait)
+                                .unwrap_or_else(|e| e.into_inner());
+                            state = back;
+                            if out.timed_out() {
+                                break;
+                            }
+                        } else {
+                            state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
+                        }
                     } else {
                         // It stands at something the CPU may write without
                         // a call of ours.
@@ -329,6 +366,7 @@ impl<W: Work> Lane<W> {
             drop(state);
             self.moved.notify_all();
             idling = W::idle();
+            idle_wait = if idling { W::idle_wait() } else { None };
         }
     }
 
@@ -435,7 +473,7 @@ impl<W: Work> Lane<W> {
         let mut units = 0;
         // The highest mark of what it is made of (renderer port #7).
         let mut mark = entry.mark;
-        if entry.what.ask().is_some() && !entry.what.folded() && entry.what.raises() {
+        if entry.what.has_ask() && !entry.what.folded() && entry.what.raises() {
             // A wait that goes: what its queue has behind it was written
             // before it was met, which is now at the latest.
             let later = W::mark_later();
@@ -534,7 +572,7 @@ impl<W: Work> Lane<W> {
                 what,
                 mark: theirs,
             } = next;
-            let waits = what.ask().is_some() && what.raises();
+            let waits = what.has_ask() && what.raises();
             match entry.what.take_along(what) {
                 Ok(run) => {
                     runs += usize::from(run);
@@ -599,7 +637,7 @@ type Recordings = std::sync::Arc<[std::sync::Arc<crate::list::thin::Recording>]>
 /// What the title's queues put in the line.
 enum Job {
     /// The queue waits for the fence (its address) to reach the value.
-    Wait(usize, u64),
+    Wait(crate::fence::FenceRef, u64),
     /// A part of a submission waits for a memory value.
     Value(crate::list::ValueWait),
     /// A submission, or a part of one: the lists' host sides and the order
@@ -618,17 +656,17 @@ enum Job {
         Vec<crate::list::Detached>,
         Vec<usize>,
         Vec<usize>,
-        Vec<(usize, u64)>,
+        Vec<(crate::fence::FenceRef, u64)>,
         bool,
         usize,
     ),
     /// A signal of the queue's.
-    Signal(usize, u64),
+    Signal(crate::fence::FenceRef, u64),
     Map(Box<dyn FnOnce() + Send>),
-    /// A frame is shown: the base texture (and optional overlay plane) and the states their lists leave them in.
+    /// A frame is shown: the base texture (and optional overlay plane), the states their lists leave them in, and their PresentX color spaces.
     Present(
-        Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
-        Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
+        Option<(std::sync::Arc<crate::resource::HostTexture>, u32, u32)>,
+        Option<(std::sync::Arc<crate::resource::HostTexture>, u32, u32)>,
         super::Shown,
     ),
 }
@@ -639,7 +677,7 @@ enum Job {
 unsafe impl Send for Job {}
 
 enum Ask {
-    Wait(usize, u64),
+    Wait(crate::fence::FenceRef, u64),
     Value(crate::list::ValueWait),
     Lists(Recordings),
 }
@@ -649,12 +687,14 @@ impl Work for Job {
 
     fn ask(&self) -> Option<Ask> {
         match self {
-            &Job::Wait(fence, value) => Some(Ask::Wait(fence, value)),
+            Job::Wait(fence, value) => Some(Ask::Wait(fence.clone(), *value)),
             Job::Value(wait) => Some(Ask::Value(*wait)),
             Job::Lists(_, lists) => Some(Ask::Lists(lists.clone())),
             _ => None,
         }
     }
+
+    fn has_ask(&self)->bool {matches!(self, Job::Wait(..)|Job::Value(..)|Job::Lists(..))}
 
     fn folded(&self) -> bool {
         matches!(self, Job::Lists(..))
@@ -725,9 +765,17 @@ impl Work for Job {
         crate::framegen::direct() && crate::framegen::idle()
     }
 
+    fn idle_wait() -> Option<Duration> {
+        if crate::framegen::direct() {
+            crate::framegen::idle_wait()
+        } else {
+            None
+        }
+    }
+
     fn met(ask: &Ask) -> bool {
         match ask {
-            &Ask::Wait(fence, value) => crate::fence::completed(fence as This) >= value,
+            Ask::Wait(fence, value) => crate::fence::completed(fence.as_this()) >= *value,
             Ask::Value(wait) => super::value_met(wait),
             Ask::Lists(recordings) => recordings.iter().all(|r| r.done()),
         }
@@ -745,6 +793,32 @@ impl Work for Job {
         let (most, most_lists) = crate::host::JOINS;
         if most < 2 {
             return Err(next);
+        }
+        // A single ordered list on either side needs no general Job reconstruction.
+        if let (Job::Run(queue, lists, order), Job::Run(next_queue, more, then)) = (&mut *self, &next)
+            && order.len() == 1 && then.len() == 1
+        {
+            if 2 > most_lists || !crate::host::joinable(
+                std::iter::once(lists[order[0]].host()), &[more[then[0]].host()]
+            ) {
+                return Err(next);
+            }
+            let split = *queue != *next_queue;
+            let Job::Run(next_queue, mut more, mut then) = next else { unreachable!() };
+            let mut joined_lists = std::mem::take(lists);
+            let mut joined_order = std::mem::take(order);
+            joined_order.push(then[0] + joined_lists.len());
+            joined_lists.append(&mut more);
+            let parts = if split {
+                then[0] = 1;
+                then
+            } else {
+                crate::host::note_same_queue_joint_skipped();
+                Vec::new()
+            };
+            STATS[JOINED].fetch_add(1, Relaxed);
+            *self = Job::Joined(next_queue, joined_lists, joined_order, parts, Vec::new(), false, 1);
+            return Ok(true);
         }
         // Nothing but waits and signals that a submission may follow.
         let (count, lists, signals) = match self {
@@ -764,9 +838,9 @@ impl Work for Job {
                     return Err(next);
                 }
             }
-            &Job::Wait(fence, value) => {
-                if crate::fence::completed(fence as This) < value
-                    && !signals.iter().any(|&(f, v)| f == fence && v >= value)
+            Job::Wait(fence, value) => {
+                if crate::fence::completed(fence.as_this()) < *value
+                    && !signals.iter().any(|(f, v)| f.as_this() == fence.as_this() && *v >= *value)
                 {
                     return Err(next);
                 }
@@ -784,7 +858,7 @@ impl Work for Job {
             }
             Job::Joined(..) | Job::Present(..) | Job::Lists(..) | Job::Map(..) => return Err(next),
         }
-        let taken = std::mem::replace(self, Job::Wait(0, 0));
+        let taken = std::mem::replace(self, Job::Run(0,Vec::new(),Vec::new()));
         let (
             mut last_queue,
             mut lists,
@@ -902,13 +976,13 @@ impl Work for Job {
                 // (A part that had no list is one all the same.)
                 QUEUED.fetch_sub(1 + merged_runs as u64, Relaxed);
                 for (fence, value) in signals {
-                    late_or_now(fence, value);
+                    late_or_now_owned(fence, value);
                 }
             }
             Job::Map(apply) => apply(),
-            Job::Signal(fence, value) => late_or_now(fence, value),
+            Job::Signal(fence, value) => late_or_now_owned(fence, value),
             Job::Present(texture, overlay, shown) => {
-                if let Some((texture, state)) = texture {
+                if let Some((texture, state, color_space)) = texture {
                     // (Where its lists were not translated when the title
                     // presented: the state they left it in.)
                     let state = if state == u32::MAX {
@@ -916,15 +990,15 @@ impl Work for Job {
                     } else {
                         state
                     };
-                    let over = overlay.as_ref().map(|(ov, ov_state)| {
+                    let over = overlay.as_ref().map(|(ov, ov_state, ov_cs)| {
                         let st = if *ov_state == u32::MAX {
                             ov.state.load(Relaxed)
                         } else {
                             *ov_state
                         };
-                        (&ov.texture, st)
+                        (&ov.texture, st, *ov_cs)
                     });
-                    super::show_planes(&texture.texture, state, over, shown);
+                    super::show_planes(&texture.texture, state, color_space, over, shown);
                 }
                 QUEUED.fetch_sub(1, Relaxed);
             }
@@ -1083,6 +1157,10 @@ pub(super) fn wake() {
     LANE.wake();
 }
 
+pub(super) fn wake_idle() {
+    LANE.wake_idle();
+}
+
 /// This thread does work the line waits for.
 pub(super) fn no_drain_here() {
     OURS.set(true);
@@ -1180,38 +1258,29 @@ pub(super) fn map(
 /// A signal of queue `this`: behind what it has in the line; if that is
 /// nothing, behind the flights in the air, or now.
 pub(super) fn signal(this: This, fence: This, value: u64) {
-    let fence = fence as usize;
-    lane().push_behind(this as usize, false, Job::Signal(fence, value), || late_or_now(fence, value));
+    lane().push_behind_lazy(this as usize,false,
+        ||Job::Signal(crate::fence::FenceRef::new(fence),value),
+        ||{if !crate::host::late_signal_borrowed(fence,value){crate::fence::set(fence,value);}});
 }
 
-/// A signal behind the flights in the air (the line holds a COM reference
-/// on the fence until it is set, `crate::fence::FenceRef`), or now if none
-/// fly. (The line's own jobs still hold the fence's address: a fence the
-/// title releases while its signal waits here is not kept alive.)
-fn late_or_now(fence: usize, value: u64) {
-    if let Err(fence) = crate::host::late_signal(crate::fence::FenceRef::new(fence as This), value) {
-        crate::fence::set(fence.as_this(), value);
+fn late_or_now_owned(fence:crate::fence::FenceRef,value:u64){
+    if let Err(fence)=crate::host::late_signal(fence,value){
+        crate::fence::set(fence.as_this(),value);
     }
 }
 
-/// Queue `this` waits for `fence`: nothing if it has nothing in the line and
-/// the fence is there already.
 pub(super) fn wait(this: This, fence: This, value: u64) {
-    let always = crate::fence::completed(fence) < value;
-    lane().push_behind(
-        this as usize,
-        always,
-        Job::Wait(fence as usize, value),
-        || {},
-    );
+    let always=crate::fence::completed(fence)<value;
+    lane().push_behind_lazy(this as usize,always,
+        ||Job::Wait(crate::fence::FenceRef::new(fence),value),||{});
 }
 
 /// A present on queue `this` of `texture`, in the state the lists recorded so
 /// far leave it in.
 pub(super) fn present(
     this: This,
-    texture: Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
-    overlay: Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
+    texture: Option<(std::sync::Arc<crate::resource::HostTexture>, u32, u32)>,
+    overlay: Option<(std::sync::Arc<crate::resource::HostTexture>, u32, u32)>,
     shown: super::Shown,
 ) {
     QUEUED.fetch_add(1, Relaxed);
@@ -1765,5 +1834,109 @@ mod tests {
         while log.lock().unwrap().len() < 6 {
             std::thread::yield_now();
         }
+    }
+}
+
+#[cfg(test)]
+mod dr20_queued_fence_lifetime {
+    use super::*;
+    use crate::object::{S_OK,slot};
+
+    #[test]
+    fn queued_signal_survives_title_release_and_sets_event() {
+        use windows_sys::Win32::Foundation::{CloseHandle,WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{CreateEventW,WaitForSingleObject};
+        let mut queue=std::ptr::null();
+        assert_eq!(super::super::create(std::ptr::null(),&super::super::QueueDesc {
+            kind:0,priority:0,flags:0,nodes:0,
+        },&super::super::QUEUE_IIDS[0],&mut queue),S_OK);
+        let create=|| {
+            let mut fence=std::ptr::null();
+            assert_eq!(crate::fence::create(std::ptr::null(),0,0,&crate::fence::FENCE_IIDS[0],&mut fence),S_OK);
+            fence
+        };
+        let gate=create();
+        let target=create();
+        let event=unsafe{CreateEventW(std::ptr::null(),0,0,std::ptr::null())};
+        assert!(!event.is_null());
+        let release=|object:This|slot::<extern "system" fn(This)->u32>(object,0x10)(object);
+        let register=slot::<extern "system" fn(This,u64,*mut std::ffi::c_void)->crate::object::HRESULT>(target,0x48);
+        assert_eq!(register(target,7,event),S_OK);
+        wait(queue,gate,1);
+        signal(queue,target,7);
+        assert!(unsafe{&*target}.owners()>=2);
+        // No subsequent access through the released title reference.
+        assert!(release(target)>=1);
+        assert_ne!(unsafe{WaitForSingleObject(event,0)},WAIT_OBJECT_0);
+        crate::fence::signal(gate,1);
+        drain();
+        assert_eq!(unsafe{WaitForSingleObject(event,5000)},WAIT_OBJECT_0);
+        unsafe{CloseHandle(event)};
+        assert_eq!(release(gate),0);
+        assert_eq!(release(queue),0);
+        println!("DR20_QUEUED_FENCE_RELEASE_EVENT exact");
+    }
+
+    #[test]
+    fn wait_snapshot_and_joined_signal_own_their_fences() {
+        let create = || {
+            let mut fence = std::ptr::null();
+            assert_eq!(crate::fence::create(std::ptr::null(), 0, 0,
+                &crate::fence::FENCE_IIDS[0], &mut fence), S_OK);
+            fence
+        };
+        let release = |fence: This| slot::<extern "system" fn(This)->u32>(fence, 0x10)(fence);
+        let gate = create();
+        let wait = Job::Wait(crate::fence::FenceRef::new(gate), 1);
+        let ask = wait.ask().unwrap();
+        drop(wait);
+        assert_eq!(unsafe { &*gate }.owners(), 2);
+        assert!(!Job::met(&ask));
+        crate::fence::set(gate, 1);
+        assert!(Job::met(&ask));
+        drop(ask);
+        assert_eq!(release(gate), 0);
+
+        let target = create();
+        let mut joined = Job::Run(0, Vec::new(), Vec::new());
+        assert!(matches!(joined.take_along(Job::Signal(
+            crate::fence::FenceRef::new(target), 7)), Ok(false)));
+        assert_eq!(unsafe { &*target }.owners(), 2);
+        assert!(matches!(&joined, Job::Joined(_, _, _, _, signals, _, _)
+            if signals.len() == 1 && signals[0].0.as_this() == target && signals[0].1 == 7));
+        drop(joined);
+        assert_eq!(release(target), 0);
+        println!("DR20_FENCE_SNAPSHOT_JOIN exact");
+    }
+
+    #[test]
+    fn queued_wait_and_signal_retain_their_fences() {
+        let mut queue=std::ptr::null();
+        assert_eq!(super::super::create(std::ptr::null(),&super::super::QueueDesc {
+            kind:0,priority:0,flags:0,nodes:0,
+        },&super::super::QUEUE_IIDS[0],&mut queue),S_OK);
+        let create=|| {
+            let mut fence=std::ptr::null();
+            assert_eq!(crate::fence::create(std::ptr::null(),0,0,&crate::fence::FENCE_IIDS[0],&mut fence),S_OK);
+            fence
+        };
+        let gate=create();
+        let target=create();
+        // An actual blocked title queue retains its wait and subsequent
+        // signal across asynchronous preparation. Keep the title owners
+        // until the jobs drain; never intentionally dereference freed memory.
+        wait(queue,gate,1);
+        signal(queue,target,7);
+        let wait_owners=unsafe{&*gate}.owners();
+        let signal_owners=unsafe{&*target}.owners();
+        assert_eq!(crate::fence::completed(target),0);
+        println!("DR20_QUEUED_FENCE_OWNERS wait={wait_owners} signal={signal_owners}");
+        crate::fence::signal(gate,1);
+        drain();
+        assert_eq!(crate::fence::completed(target),7);
+        for object in [gate,target,queue] {
+            assert_eq!(slot::<extern "system" fn(This)->u32>(object,0x10)(object),0);
+        }
+        assert!(wait_owners>=2 && signal_owners>=2,"asynchronous queued work owns no fence reference");
     }
 }

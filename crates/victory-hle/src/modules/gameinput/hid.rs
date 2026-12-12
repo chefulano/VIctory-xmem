@@ -323,8 +323,16 @@ pub(super) fn normalise(value: i64, min: i64, max: i64) -> f32 {
     ((2.0 * (value - min) as f64 / (max - min) as f64 - 1.0) as f32).clamp(-1.0, 1.0)
 }
 
+/// Physical HID controller category detected for automatic button-prompt selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DetectedHidPad {
+    None,
+    Sony,
+    Other,
+}
+
 #[cfg(windows)]
-pub(super) use host::Pads;
+pub(super) use host::{Pads, detect_connected_pad};
 
 #[cfg(windows)]
 mod host {
@@ -737,6 +745,65 @@ mod host {
         }
     }
 
+    /// Whether a Sony DS4 USB wireless adapter (`0x0BA0`) currently has a paired
+    /// controller (updated by [`listen`] from report byte 31 bit 2).
+    static DONGLE_PAIRED: AtomicBool = AtomicBool::new(false);
+
+    /// Synchronously classifies any currently connected physical HID gamepad for
+    /// `VICTORY_PROMPTS=auto`: prefers Sony DualSense/DualShock 4 (even if Wine
+    /// also exposes it through XInput `IG_` paths), skips unpaired `0x0BA0`
+    /// dongles, and reports `Other` for non-Sony HID gamepads.
+    pub(in super::super) fn detect_connected_pad() -> DetectedHidPad {
+        let mut other = false;
+        for path in hid_paths() {
+            let Some(handle) = Handle::open(&path, 0).or_else(|| Handle::open(&path, GENERIC_READ))
+            else {
+                continue;
+            };
+            let mut attributes = HIDD_ATTRIBUTES {
+                Size: size_of::<HIDD_ATTRIBUTES>() as u32,
+                ..Default::default()
+            };
+            let mut raw: PHIDP_PREPARSED_DATA = 0;
+            // SAFETY: valid open HID handle and out pointers.
+            if !unsafe { HidD_GetAttributes(handle.0, &mut attributes) }
+                || !unsafe { HidD_GetPreparsedData(handle.0, &mut raw) }
+            {
+                continue;
+            }
+            let preparsed = Preparsed(raw);
+            let mut caps = HIDP_CAPS::default();
+            // SAFETY: this device's preparsed data.
+            if unsafe { HidP_GetCaps(preparsed.0, &mut caps) } != HIDP_STATUS_SUCCESS
+                || caps.UsagePage != 0x01
+                || !matches!(caps.Usage, JOYSTICK | GAMEPAD)
+            {
+                continue;
+            }
+            if Sony::of(attributes.VendorID, attributes.ProductID).is_some() {
+                if attributes.ProductID == 0x0BA0 {
+                    let paired = if is_xinput(&path) {
+                        super::super::any_xinput_pad()
+                    } else {
+                        DONGLE_PAIRED.load(Ordering::Acquire)
+                    };
+                    if !paired {
+                        continue;
+                    }
+                }
+                return DetectedHidPad::Sony;
+            }
+            if !is_xinput(&path) {
+                other = true;
+            }
+        }
+        if other {
+            DetectedHidPad::Other
+        } else {
+            DetectedHidPad::None
+        }
+    }
+
     /// Reads pad reports until the device goes away.
     fn listen(pad: &Pad, reader: &Reader, length: usize, read: &Handle) {
         let mut report = vec![0u8; length.max(1)];
@@ -756,7 +823,12 @@ mod host {
                 break;
             }
             match reader.read(&mut report[..got as usize]) {
-                Some(state) => *super::super::lock(&pad.state) = Some(state),
+                Some(state) => {
+                    if matches!(reader, Reader::Sony(Sony::DualShock4, true)) {
+                        DONGLE_PAIRED.store(true, Ordering::Release);
+                    }
+                    *super::super::lock(&pad.state) = Some(state);
+                }
                 None => {
                     // Sony USB wireless adapter (0x0BA0) reports bit 2 of byte 31
                     // when no DualShock 4 is paired; clear state so it does not
@@ -766,10 +838,14 @@ mod host {
                         && report[0] == 0x01
                         && report[31] & 0x04 != 0
                     {
+                        DONGLE_PAIRED.store(false, Ordering::Release);
                         *super::super::lock(&pad.state) = None;
                     }
                 }
             }
+        }
+        if matches!(reader, Reader::Sony(Sony::DualShock4, true)) {
+            DONGLE_PAIRED.store(false, Ordering::Release);
         }
         pad.connected.store(false, Ordering::Relaxed);
         tracing::info!("HID pad disconnected");

@@ -12,18 +12,21 @@ pub(crate) enum Kind {
     Builder,
     /// A program that reads title memory by address (walks the structures).
     Walks,
+    /// A lifted native ray-query program.
+    Lifted,
     /// Any other compute dispatch.
     #[default]
     Other,
 }
 
 impl Kind {
-    pub(crate) const ALL: [Kind; 3] = [Kind::Builder, Kind::Walks, Kind::Other];
+    pub(crate) const ALL: [Kind; 4] = [Kind::Builder, Kind::Walks, Kind::Lifted, Kind::Other];
 
     pub(crate) fn name(self) -> &'static str {
         match self {
             Kind::Builder => "the structure builder",
             Kind::Walks => "programs that walk the structures",
+            Kind::Lifted => "programs with hardware ray queries",
             Kind::Other => "other dispatches",
         }
     }

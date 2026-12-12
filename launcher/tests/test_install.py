@@ -9,6 +9,7 @@ from pathlib import Path
 from victory_launcher import config
 from victory_launcher.core.install import (
     PROGRAM_PACKAGES,
+    MESA_DEV_PACKAGES,
     clone_command,
     distrobox_install_command,
     install_script,
@@ -41,6 +42,25 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(programs, ["git", "ninja", "x86_64-w64-mingw32-gcc"])
         self.assertEqual(modules, ["libdrm", "libdrm_amdgpu", "xcb", "xcb-randr", "wayland-protocols"])
 
+    def test_outdated_modules_are_distinguished_from_missing(self) -> None:
+        from victory_launcher.core.install import parse_outdated_modules
+
+        lines = [
+            "install first: libdrm >= 2.4.133 xcb-dri3 >= 1.13 wayland-protocols >= 1.49",
+            "  libdrm >= 2.4.133 (installed: 2.4.132; does not satisfy requirement)",
+            "  xcb-dri3 >= 1.13 (not found by pkg-config)",
+            "  wayland-protocols >= 1.49 (installed: 1.47; does not satisfy requirement)",
+            "  unrelated >= 5 (installed: 4; does not satisfy requirement)",
+        ]
+        programs, modules = parse_install_first(lines)
+        self.assertEqual(programs, [])
+        self.assertEqual(parse_outdated_modules(lines, modules), {
+            "libdrm": "installed 2.4.132; requires >= 2.4.133",
+            "wayland-protocols": "installed 1.47; requires >= 1.49",
+        })
+        self.assertEqual(parse_outdated_modules(["install first: xcb-dri3"], ["xcb-dri3"]), {})
+        self.assertEqual(parse_outdated_modules(lines, []), {})
+
     def test_every_setup_program_has_a_package(self) -> None:
         progs = setup_sh_programs() + ["wine", "rustup"]
         for manager, table in PROGRAM_PACKAGES.items():
@@ -57,14 +77,56 @@ class InstallTests(unittest.TestCase):
         self.assertIn("dnf install -y ninja-build", script)
         self.assertIn("apt-get install -y ninja-build", script)
         self.assertIn("pacman -S --needed --noconfirm ninja", script)
+        # Ubuntu 24.04 ships clang-cl in clang-tools, not clang (#951).
+        apt_clang_pkgs, apt_unknown = packages_for("apt", ["clang-cl"], [])
+        self.assertIn("clang-tools", apt_clang_pkgs)
+        self.assertEqual(apt_unknown, [])
         cmd = distrobox_install_command("development", script)
         self.assertEqual(cmd.argv[:6], ("distrobox", "enter", "--no-tty", "development", "--", "sudo"))
+
+    def test_xcb_split_development_packages(self) -> None:
+        _, modules = parse_install_first([
+            "install first: xcb-randr xcb-dri3 >= 1.13 xcb-present >= 1.13 xcb-sync xcb-xfixes",
+        ])
+        self.assertEqual(modules, ["xcb-randr", "xcb-dri3", "xcb-present", "xcb-sync", "xcb-xfixes"])
+        expected = {"libxcb-randr0-dev", "libxcb-dri3-dev", "libxcb-present-dev",
+                    "libxcb-sync-dev", "libxcb-xfixes0-dev", "libxcb-shm0-dev"}
+        pkgs, unknown = packages_for("apt", [], modules)
+        self.assertEqual(unknown, [])
+        self.assertTrue(expected.issubset(pkgs), sorted(expected.difference(pkgs)))
+        script = install_script([], modules)
+        apt_line = next(line for line in script.splitlines() if line.startswith("  exec apt-get "))
+        self.assertTrue(expected.issubset(apt_line.split()))
+        self.assertIn("libxcb-devel", packages_for("dnf", [], modules)[0])
+        self.assertIn("libxcb", packages_for("pacman", [], modules)[0])
+
+    def test_mesa_packages_match_setup_hints(self) -> None:
+        text = (REPO_ROOT / "setup.sh").read_text(encoding="utf-8")
+        for manager, label in (("apt", "Debian/Ubuntu"), ("dnf", "Fedora/Nobara"),
+                               ("pacman", "Arch/CachyOS")):
+            hint = next(line for line in text.splitlines()
+                        if label + ":" in line and "libdrm" in line)
+            pkgs = hint.split(label + ":", 1)[1].split('"', 1)[0].split()
+            self.assertEqual(set(MESA_DEV_PACKAGES[manager]), set(pkgs), manager)
 
     def test_clone_command(self) -> None:
         cmd = clone_command(Path("/home/u/Games"), "VIctory-xmem")
         self.assertEqual(cmd.argv[-1], "/home/u/Games/VIctory-xmem")
         with self.assertRaises(ValueError):
             clone_command(Path("/x"), "../evil")
+
+    def test_clone_rejects_nested_checkout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "outer"
+            root.mkdir()
+            (root / ".victory-root").touch()
+            with self.assertRaisesRegex(ValueError, "another VIctory checkout"):
+                clone_command(root / "subdir")
+            link = Path(tmp) / "alias"
+            link.symlink_to(root, target_is_directory=True)
+            with self.assertRaisesRegex(ValueError, "another VIctory checkout"):
+                clone_command(link)
+            clone_command(Path(tmp), "sibling")
 
     def test_versions(self) -> None:
         self.assertTrue(is_newer("0.2.0", "0.1.0"))

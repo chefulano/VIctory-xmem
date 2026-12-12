@@ -16,6 +16,9 @@
 //!
 //! The entry is our own encoding of [`HostShader`]: a field added to it
 //! must be added to `encode` and `decode` too, and [`FORMAT`] bumped.
+//! (The ray queries of a translation, `VICTORY_HW_RT=1`, follow as an
+//! optional last section, there only when the translation has some: entries
+//! without the switch are unchanged, so no bump.)
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -25,7 +28,20 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 const FORMAT: u32 = 3;
 
 use victory_pipeline::{Cache, Converter};
-use victory_shader::emit::{HostShader, StaticSampler, UserData};
+use victory_shader::emit::{HostShader, RayQueries, StaticSampler, UserData};
+
+/// A translated shader and what became of its ray queries (`VICTORY_HW_RT=1`;
+/// empty without it): the root slots of its host structures are bound from
+/// that ([`crate::hwrt`]).
+pub(crate) type Translation = (HostShader, RayQueries);
+
+/// The translator on `container`, with the ray queries it noted for it (on
+/// this thread, right after).
+fn translate_now(container: &[u8]) -> Result<Translation, String> {
+    let shader = victory_shader::emit::translate(container).map_err(|e| e.to_string());
+    let ray_queries = victory_shader::emit::take_ray_queries();
+    shader.map(|s| (s, ray_queries))
+}
 use victory_shader::resource::RootIndexedView;
 use victory_shader::{HwStage, RootType};
 
@@ -45,6 +61,98 @@ static CHANGED: AtomicU64 = AtomicU64::new(0);
 
 /// The build of the translator.
 pub(crate) const SOURCE: &str = victory_shader::emit::SOURCE;
+
+/// File inside the shader cache directory recording verified full
+/// `victory shaders` runs per `(source_hash, hwrt_mode)` so tools can detect
+/// coexisting multi-branch shader sets without relying on VSH2 file mtimes.
+const TRANSLATED_SETS: &str = ".translated-sets";
+const MAX_TRANSLATED_SETS: usize = 32;
+
+/// Current hardware ray-tracing shader mode tag for cache metadata.
+pub fn hwrt_mode_tag() -> &'static str {
+    if !victory_shader::emit::hw_rt() {
+        "std"
+    } else if victory_shader::emit::hw_rt_lift() {
+        "hwrt"
+    } else {
+        "hwrt-nolift"
+    }
+}
+
+/// Records that `victory shaders` completed a pass of `count` cached shaders
+/// for the current translator build and HWRT mode in the active shader cache
+/// directory.
+pub fn mark_precompile_complete(count: usize) {
+    if count == 0 {
+        return;
+    }
+    let Some(dir) = DIR.get() else {
+        return;
+    };
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    if let Err(err) = record_translated_set(
+        dir,
+        SOURCE,
+        hwrt_mode_tag(),
+        victory_shader::TRANSLATOR_VERSION,
+        victory_shader::FORK_TRANSLATOR_REVISION,
+        victory_shader::emit::RECORDS_REVISION,
+        count,
+        now_secs,
+    ) {
+        tracing::warn!(error = %err, "could not write shader cache completion marker");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_translated_set(
+    dir: &std::path::Path,
+    source: &str,
+    mode: &str,
+    translator_version: u32,
+    fork_revision: u32,
+    records_revision: u32,
+    count: usize,
+    now_secs: u64,
+) -> std::io::Result<()> {
+    let dest = dir.join(TRANSLATED_SETS);
+    let mut kept: Vec<String> = Vec::new();
+    if let Ok(existing) = std::fs::read_to_string(&dest) {
+        for line in existing.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut fields = trimmed.split_whitespace();
+            let (Some(ver), Some(src), Some(m)) = (fields.next(), fields.next(), fields.next())
+            else {
+                continue;
+            };
+            if ver != "v1" || (src == source && m == mode) {
+                continue;
+            }
+            kept.push(trimmed.to_owned());
+        }
+    }
+    kept.push(format!(
+        "v1 {source} {mode} {translator_version} {fork_revision} {records_revision} {count} {now_secs}"
+    ));
+    if kept.len() > MAX_TRANSLATED_SETS {
+        let drop_n = kept.len() - MAX_TRANSLATED_SETS;
+        kept.drain(..drop_n);
+    }
+    let body = kept.join("\n") + "\n";
+    let tmp = dir.join(format!("{TRANSLATED_SETS}.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, &body)?;
+    if std::fs::rename(&tmp, &dest).is_err() {
+        let write_res = std::fs::write(&dest, &body);
+        let _ = std::fs::remove_file(&tmp);
+        write_res?;
+    }
+    Ok(())
+}
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
@@ -214,6 +322,13 @@ fn build() -> [u8; 32] {
     for value in victory_shader::emit::host_settings() {
         hash.update(&value.to_le_bytes());
     }
+    // Hardware ray tracing (`VICTORY_HW_RT=1`): only when on, so the caches
+    // made without it stay valid. ("rq": entries made with it before their
+    // ray queries were kept in them would bind no structures.)
+    if victory_shader::emit::hw_rt() {
+        hash.update(b"hw_rt rq");
+        hash.update(&[u8::from(victory_shader::emit::hw_rt_lift())]);
+    }
     let records = victory_shader::emit::records();
     if records != 0 {
         hash.update(b"records");
@@ -236,10 +351,9 @@ pub(crate) fn translation() -> [u8; 32] {
 pub fn precompile(container: &[u8]) -> Result<bool, String> {
     let _ = crate::host::host();
     let misses = MISSES.load(Ordering::Relaxed);
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
     match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate)?,
-        None => translate(container)?,
+        Some(cache) => cached(cache, &build(), container, translate_now)?,
+        None => translate_now(container)?,
     };
     // (Counts other threads' misses too: the caller only adds them up.)
     Ok(MISSES.load(Ordering::Relaxed) == misses)
@@ -247,20 +361,22 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 
 /// The translation of a console shader container, from the cache when
 /// there is one.
-pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+pub(crate) fn host_shader(container: &[u8]) -> Result<Translation, String> {
     match CACHE.get() {
-        Some(cache) => cached_id(cache, "shader.dxil", &build(), container, translate),
-        None => translate(container),
+        Some(cache) => cached_id(cache, "shader.dxil", &build(), container, translate_now),
+        None => translate_now(container),
     }
 }
 
 /// The quad sample mask variant of a pixel shader's translation
 /// (`victory_shader::emit::translate_quad_masked`), stored under its own
 /// converter id so it never collides with regular translations.
-pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
-    let translate =
-        |c: &[u8]| victory_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
+pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<Translation, String> {
+    let translate = |c: &[u8]| {
+        let shader = victory_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
+        let ray_queries = victory_shader::emit::take_ray_queries();
+        shader.map(|s| (s, ray_queries))
+    };
     match CACHE.get() {
         Some(cache) => cached_id(
             cache,
@@ -283,7 +399,7 @@ struct Translate<'a, F> {
     ran: AtomicBool,
 }
 
-impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<'_, F> {
+impl<F: Fn(&[u8]) -> Result<Translation, String> + Send + Sync> Converter for Translate<'_, F> {
     fn id(&self) -> &'static str {
         self.id
     }
@@ -298,8 +414,40 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     }
 }
 
+/// The ray-query section's tag ([`encode`]).
+const RAY_QUERIES: &[u8; 4] = b"RQ01";
+
+/// The ray queries' words, if there are any to keep.
+fn encode_ray_queries(out: &mut Vec<u8>, q: &RayQueries) {
+    if *q == RayQueries::default() {
+        return;
+    }
+    let word = |out: &mut Vec<u8>, v: u32| out.extend(v.to_le_bytes());
+    out.extend(RAY_QUERIES);
+    word(out, q.tlas_srvs.len() as u32);
+    for &(tlas, table, dword) in &q.tlas_srvs {
+        word(out, u32::from(tlas));
+        word(out, u32::from(table));
+        word(out, dword);
+    }
+    for v in [q.found[0], q.found[1], q.lifted[0], q.lifted[1]] {
+        word(out, u32::from(v));
+    }
+    let why = q.why.as_deref().map_or(&[][..], str::as_bytes);
+    word(out, u32::from(q.why.is_some()));
+    word(out, why.len() as u32);
+    out.extend(why);
+}
+
 fn shader_input(build: &[u8; 32], container: &[u8]) -> Vec<u8> {
     let mut key = *build;
+    if let Some(revision) = victory_shader::emit::cascade_tiles::revision(container) {
+        key = blake3::derive_key(revision, &key);
+    }
+    if victory_shader::emit::hw_rt() && victory_shader::emit::hwrt_callbacks::applies_to(container)
+    {
+        key = blake3::derive_key(victory_shader::emit::hwrt_callbacks::REVISION, &key);
+    }
     if victory_shader::emit::shadow_mask::applies_to(container) {
         key = blake3::derive_key(victory_shader::emit::shadow_mask::REVISION, build);
     }
@@ -364,8 +512,8 @@ fn cached(
     cache: &Cache,
     build: &[u8; 32],
     container: &[u8],
-    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
-) -> Result<HostShader, String> {
+    translate: impl Fn(&[u8]) -> Result<Translation, String> + Send + Sync,
+) -> Result<Translation, String> {
     cached_by(cache, "shader.dxil", build, SOURCE, container, translate)
 }
 
@@ -374,8 +522,8 @@ fn cached_id(
     id: &'static str,
     build: &[u8; 32],
     container: &[u8],
-    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
-) -> Result<HostShader, String> {
+    translate: impl Fn(&[u8]) -> Result<Translation, String> + Send + Sync,
+) -> Result<Translation, String> {
     cached_by(cache, id, build, SOURCE, container, translate)
 }
 
@@ -386,8 +534,8 @@ fn cached_by(
     build: &[u8; 32],
     source: &str,
     container: &[u8],
-    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
-) -> Result<HostShader, String> {
+    translate: impl Fn(&[u8]) -> Result<Translation, String> + Send + Sync,
+) -> Result<Translation, String> {
     let input = shader_input(build, container);
     let converter = Translate {
         id,
@@ -395,7 +543,7 @@ fn cached_by(
         source,
         ran: AtomicBool::new(false),
     };
-    let mut old: Option<HostShader> = None;
+    let mut old: Option<Translation> = None;
     for _ in 0..3 {
         let path = cache
             .get_or_convert(&converter, &input)
@@ -483,7 +631,7 @@ fn root_type(code: u32) -> RootType {
 
 /// Little-endian words and length-prefixed lists, after the build of the
 /// translator that made the entry (`source`, length-prefixed).
-fn encode(s: &HostShader, source: &str) -> Vec<u8> {
+fn encode((s, ray_queries): &Translation, source: &str) -> Vec<u8> {
     let mut out = MAGIC.to_vec();
     let word = |out: &mut Vec<u8>, v: u32| out.extend(v.to_le_bytes());
     word(&mut out, source.len() as u32);
@@ -544,11 +692,12 @@ fn encode(s: &HostShader, source: &str) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, dword);
     }
+    encode_ray_queries(&mut out, ray_queries);
     out
 }
 
 /// The shader and the build of the translator that made it.
-fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
+fn decode(bytes: &[u8]) -> Option<(Translation, Vec<u8>)> {
     struct Reader<'a>(&'a [u8]);
     impl<'a> Reader<'a> {
         fn take(&mut self, n: usize) -> Option<&'a [u8]> {
@@ -619,8 +768,37 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
     for _ in 0..n {
         half_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
+    let mut ray_queries = RayQueries::default();
+    if !r.0.is_empty() {
+        if r.take(4)? != RAY_QUERIES {
+            return None;
+        }
+        let n = r.word()? as usize;
+        let mut tlas_srvs = Vec::with_capacity(n.min(16));
+        for _ in 0..n {
+            let tlas = u8::try_from(r.word()?).ok()?;
+            let table = u8::try_from(r.word()?).ok()?;
+            tlas_srvs.push((tlas, table, r.word()?));
+        }
+        let mut counts = [0u16; 4];
+        for c in &mut counts {
+            *c = u16::try_from(r.word()?).ok()?;
+        }
+        let has_why = r.word()? != 0;
+        let why = String::from_utf8(r.list()?).ok()?;
+        ray_queries = RayQueries {
+            tlas_srvs,
+            found: [counts[0], counts[1]],
+            lifted: [counts[2], counts[3]],
+            why: has_why.then_some(why),
+        };
+        // (An empty record is never written.)
+        if ray_queries == RayQueries::default() {
+            return None;
+        }
+    }
     r.0.is_empty().then_some((
-        HostShader {
+        (HostShader {
             stage,
             dxil,
             user_data,
@@ -631,7 +809,7 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
             root_uavs,
             root_indexed_views,
             half_views,
-        },
+        }, ray_queries),
         made_by,
     ))
 }
@@ -640,7 +818,11 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
 mod tests {
     use super::*;
 
-    fn shader() -> HostShader {
+    fn shader() -> Translation {
+        (host(), RayQueries::default())
+    }
+
+    fn host() -> HostShader {
         HostShader {
             stage: HwStage::Ps,
             dxil: b"DXBC and the rest".to_vec(),
@@ -700,7 +882,7 @@ mod tests {
         assert_eq!(runs.load(Ordering::Relaxed), 3);
 
         // Failures are not stored.
-        let fail = |_: &[u8]| Err::<HostShader, _>("unsupported".to_owned());
+        let fail = |_: &[u8]| Err::<Translation, _>("unsupported".to_owned());
         assert!(cached(&cache, &build, b"other", fail).is_err());
     }
 
@@ -729,6 +911,40 @@ mod tests {
         assert_eq!(decode(&v1), None);
     }
 
+    /// A translation's ray queries come back with it; one without any is
+    /// encoded as before they were kept.
+    #[test]
+    fn ray_queries_round_trip_only_when_there_are_some() {
+        let plain = encode(&shader(), "made by");
+        let traced = (
+            host(),
+            RayQueries {
+                tlas_srvs: vec![(230, 4, 12), (231, 4, 20)],
+                found: [5, 1],
+                lifted: [4, 1],
+                why: Some("unrecognized live-out value".to_owned()),
+            },
+        );
+        let bytes = encode(&traced, "made by");
+        assert_eq!(&bytes[..plain.len()], plain.as_slice());
+        assert_eq!(decode(&bytes), Some((traced.clone(), b"made by".to_vec())));
+        // No reason given, counts only.
+        let counted = (
+            host(),
+            RayQueries {
+                found: [2, 0],
+                ..RayQueries::default()
+            },
+        );
+        let counted_bytes = encode(&counted, "made by");
+        assert_eq!(decode(&counted_bytes), Some((counted, b"made by".to_vec())));
+        // Damage in the section: refused.
+        assert_eq!(decode(&bytes[..bytes.len() - 1]), None);
+        let mut tag = bytes.clone();
+        tag[plain.len()] = b'X';
+        assert_eq!(decode(&tag), None);
+    }
+
     /// An entry an earlier build of the translator made, under the same
     /// version, is translated again in its place, and a different result
     /// counted.
@@ -741,7 +957,7 @@ mod tests {
         let runs = AtomicU64::new(0);
         let old = || {
             let mut s = shader();
-            s.dxil = b"the old translation".to_vec();
+            s.0.dxil = b"the old translation".to_vec();
             s
         };
         let first = |_: &[u8]| {
@@ -771,7 +987,7 @@ mod tests {
         assert_eq!(runs.load(Ordering::Relaxed), 2);
         // Quad-masked variant uses its own converter id and does not collide.
         let mut q = shader();
-        q.dxil = b"quad mask variant".to_vec();
+        q.0.dxil = b"quad mask variant".to_vec();
         assert_eq!(
             cached_by(
                 &cache,
@@ -786,5 +1002,34 @@ mod tests {
         // (Other tests count too; these at least.)
         let (s, r, c) = stale_counts();
         assert!(s > stale && r > refreshed && c > changed, "{s} {r} {c}");
+    }
+
+    #[test]
+    fn translated_sets_marker_preserves_multiple_branches_and_deduplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let main_hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let unstable_hash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        record_translated_set(dir.path(), main_hash, "hwrt", 20, 15, 10, 26062, 1000).unwrap();
+        record_translated_set(dir.path(), unstable_hash, "hwrt", 20, 20, 10, 26100, 2000).unwrap();
+        record_translated_set(dir.path(), main_hash, "std", 20, 15, 10, 26062, 2500).unwrap();
+        // Re-running main hwrt updates its entry in place without dropping unstable or std.
+        record_translated_set(dir.path(), main_hash, "hwrt", 20, 15, 10, 26065, 3000).unwrap();
+
+        let text = std::fs::read_to_string(dir.path().join(TRANSLATED_SETS)).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(
+            lines[0],
+            format!("v1 {unstable_hash} hwrt 20 20 10 26100 2000")
+        );
+        assert_eq!(
+            lines[1],
+            format!("v1 {main_hash} std 20 15 10 26062 2500")
+        );
+        assert_eq!(
+            lines[2],
+            format!("v1 {main_hash} hwrt 20 15 10 26065 3000")
+        );
     }
 }

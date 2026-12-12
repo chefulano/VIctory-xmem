@@ -52,6 +52,16 @@ pub enum Atom {
     Constant(u64),
 }
 
+/// Something known about an atom, for [`Bools::sat_with`]: true of every lane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Fact {
+    /// The atom holds exactly where this condition does.
+    Equals(Bool),
+    /// Where the atom holds, at least one of these does (where it doesn't,
+    /// nothing is known). Empty: the atom never holds.
+    WithinAny(Vec<Bool>),
+}
+
 /// Reduced ordered binary decision diagrams over [`Atom`]s.
 #[derive(Debug, Clone)]
 pub struct Bools {
@@ -69,6 +79,7 @@ pub struct Bools {
 
 /// The tables below have small integer keys; SipHash dominated run time.
 type Map<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
+type Set<T> = HashSet<T, BuildHasherDefault<Fx>>;
 
 /// FxHash's multiply-rotate step.
 #[derive(Default)]
@@ -476,6 +487,109 @@ impl Bools {
         true
     }
 
+    /// Exact O(|BDD|) satisfiability: whether `(root == want)` holds for some
+    /// lane when every `(atom, val)` in `fixed` is held to `val`. Unlike
+    /// [`Self::meet_seen`] (a tree search that gives up at `MAX_MEET` on deep
+    /// diagrams with many diamonds, answering "maybe"), each node is visited
+    /// once. (dakisback2/VIctory-Nvidia-Linux 5485daf7)
+    pub fn sat_under_atoms(&self, root: Bool, want: bool, fixed: &HashMap<Atom, bool>) -> bool {
+        if root == Bool::FALSE {
+            return !want;
+        }
+        if root == Bool::TRUE {
+            return want;
+        }
+        let mut fixed_vars: Map<u32, bool> = Map::default();
+        let mut max_v = 0u32;
+        for (&atom, &val) in fixed {
+            if let Some(&v) = self.ids.get(&atom) {
+                fixed_vars.insert(v, val);
+                max_v = max_v.max(v);
+            }
+        }
+        if fixed_vars.is_empty() {
+            // Reduced diagram: every non-constant node reaches both constants.
+            return true;
+        }
+        fn go(
+            bools: &Bools,
+            b: Bool,
+            want: bool,
+            fixed_vars: &Map<u32, bool>,
+            max_v: u32,
+            memo: &mut Map<Bool, bool>,
+        ) -> bool {
+            if b == Bool::FALSE {
+                return !want;
+            }
+            if b == Bool::TRUE {
+                return want;
+            }
+            let (v, lo, hi) = bools.nodes[b.0 as usize];
+            if v > max_v {
+                // No fixed variable below (variables grow toward the leaves).
+                return true;
+            }
+            if let Some(&r) = memo.get(&b) {
+                return r;
+            }
+            let r = if let Some(&val) = fixed_vars.get(&v) {
+                go(bools, if val { hi } else { lo }, want, fixed_vars, max_v, memo)
+            } else {
+                go(bools, lo, want, fixed_vars, max_v, memo)
+                    || go(bools, hi, want, fixed_vars, max_v, memo)
+            };
+            memo.insert(b, r);
+            r
+        }
+        let mut memo = Map::default();
+        go(self, root, want, &fixed_vars, max_v, &mut memo)
+    }
+
+    /// Exact O(|BDD|): whether every lane satisfying `b` has `atom ==
+    /// expected` (vacuously for `b == FALSE`). (5485daf7)
+    pub fn implies_atom(&self, b: Bool, atom: Atom, expected: bool) -> bool {
+        if b == Bool::FALSE {
+            return true;
+        }
+        if b == Bool::TRUE {
+            return false;
+        }
+        let Some(&target_v) = self.ids.get(&atom) else {
+            return false;
+        };
+        fn sat_forbidden(
+            bools: &Bools,
+            b: Bool,
+            target_v: u32,
+            forbid_val: bool,
+            memo: &mut Map<Bool, bool>,
+        ) -> bool {
+            if b == Bool::FALSE {
+                return false;
+            }
+            if b == Bool::TRUE {
+                return true;
+            }
+            let (v, lo, hi) = bools.nodes[b.0 as usize];
+            if v > target_v {
+                return true;
+            }
+            if v == target_v {
+                return (if forbid_val { hi } else { lo }) != Bool::FALSE;
+            }
+            if let Some(&r) = memo.get(&b) {
+                return r;
+            }
+            let r = sat_forbidden(bools, lo, target_v, forbid_val, memo)
+                || sat_forbidden(bools, hi, target_v, forbid_val, memo);
+            memo.insert(b, r);
+            r
+        }
+        let mut memo = Map::default();
+        !sat_forbidden(self, b, target_v, !expected, &mut memo)
+    }
+
     /// [`Self::meet_seen`] with `budget` case splits.
     fn meet_within(&self, all: &[(Bool, bool)], mut budget: usize, seen: &mut Meets) -> bool {
         let mut work = all
@@ -637,6 +751,93 @@ impl Bools {
             self.implies_capped_in(a0, b0, cap, memo) && self.implies_capped_in(a1, b1, cap, memo);
         memo.insert((a, b), r);
         r
+    }
+
+    /// Whether some lane can satisfy every `(b, holds)` of `terms` (`b` where
+    /// `holds`, its negation where not) given `facts`, which must be true of
+    /// every lane. `Some(false)`: no lane can (a proof, as far as the facts
+    /// are true); `Some(true)`: the facts don't rule it out; `None` when
+    /// `budget` case splits did not settle it. Never a guess either way.
+    pub(crate) fn sat_with(
+        &self,
+        terms: &[(Bool, bool)],
+        facts: &HashMap<Atom, Fact>,
+        budget: usize,
+    ) -> Option<bool> {
+        let mut by_var: Map<u32, &Fact> = Map::default();
+        for (atom, fact) in facts {
+            // An atom no condition was ever built on can't occur in `terms`.
+            if let Some(&v) = self.ids.get(atom) {
+                by_var.insert(v, fact);
+            }
+        }
+        let mut left = budget;
+        self.sat_with_in(terms.to_vec(), &by_var, &mut Map::default(), &mut left)
+    }
+
+    /// [`Self::sat_with`]'s search: case splits on the smallest top variable
+    /// of the open terms; splitting an atom with a fact adds what the fact
+    /// says for that value (an equality's condition with the same value; one
+    /// branch per disjunct of an implication when it holds). `assign` holds
+    /// the splits taken; terms are followed down through assigned variables
+    /// lazily, so no node is built (`&self`).
+    fn sat_with_in(
+        &self,
+        terms: Vec<(Bool, bool)>,
+        facts: &Map<u32, &Fact>,
+        assign: &mut Map<u32, bool>,
+        left: &mut usize,
+    ) -> Option<bool> {
+        let mut open = Vec::with_capacity(terms.len());
+        for (mut b, holds) in terms {
+            loop {
+                let (v, lo, hi) = self.nodes[b.0 as usize];
+                match (v != TERMINAL).then(|| assign.get(&v)).flatten() {
+                    Some(&x) => b = if x { hi } else { lo },
+                    None => break,
+                }
+            }
+            if b == Bool::TRUE || b == Bool::FALSE {
+                if (b == Bool::TRUE) != holds {
+                    return Some(false);
+                }
+                continue;
+            }
+            open.push((b, holds));
+        }
+        let Some(v) = open.iter().map(|&(b, _)| self.nodes[b.0 as usize].0).min() else {
+            return Some(true);
+        };
+        if *left == 0 {
+            return None;
+        }
+        *left -= 1;
+        let mut undecided = false;
+        for x in [false, true] {
+            // What the fact on `v` adds when `v` is `x`: alternatives, each a
+            // term to add (`None`: nothing to add).
+            let alternatives: Vec<Option<(Bool, bool)>> = match facts.get(&v) {
+                Some(Fact::Equals(m)) => vec![Some((*m, x))],
+                Some(Fact::WithinAny(es)) if x => es.iter().map(|&e| Some((e, true))).collect(),
+                _ => vec![None],
+            };
+            assign.insert(v, x);
+            for add in alternatives {
+                let mut next = open.clone();
+                next.extend(add);
+                let r = self.sat_with_in(next, facts, assign, left);
+                match r {
+                    Some(true) => {
+                        assign.remove(&v);
+                        return Some(true);
+                    }
+                    Some(false) => {}
+                    None => undecided = true,
+                }
+            }
+            assign.remove(&v);
+        }
+        if undecided { None } else { Some(false) }
     }
 
     /// Whether `a & b == FALSE`, bounded to `cap` visits.
@@ -973,15 +1174,43 @@ pub(crate) fn structure_wide(
     program: &Program,
     wide: &HashSet<usize>,
 ) -> Result<Structured, ShaderError> {
-    let helped = if wide.is_empty() {
-        helped(program)?
-    } else {
-        HashSet::new()
-    };
     let mut l = Lanes::new(program)?;
-    l.wide = wide.clone();
-    l.whole = !helped.is_empty();
-    l.helped = helped;
+    let needs_wqm_check = wide.is_empty()
+        && program.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+            matches!(i.name(), "s_wqm_b32" | "s_wqm_b64")
+                && matches!(&i.fields, Fields::Sop { src, .. }
+                    if !matches!(src.first(), Some(&Operand::Scalar { code, .. }) if code == EXEC))
+        });
+    if needs_wqm_check {
+        loop {
+            let mut execs = l.masks_in_order();
+            let cond = l.paths(&mut execs)?;
+            let (wrong, new_derived) = l.check_joins(&cond);
+            if l.b.overflow {
+                return Err(TOO_LARGE);
+            }
+            let found = if wrong.is_empty() && new_derived.is_empty() {
+                l.helped_now()
+            } else {
+                Vec::new()
+            };
+            if wrong.is_empty() && new_derived.is_empty() && found.is_empty() {
+                let helped: Vec<_> = l.helped.iter().copied().collect();
+
+                l = Lanes::new(program)?;
+                l.add_helped(&helped);
+                l.whole = !helped.is_empty();
+
+                break;
+            }
+            l.unresolved.extend(wrong);
+            l.derived_phis.extend(new_derived);
+            l.add_helped(&found);
+            l.reset();
+        }
+    } else {
+        l.set_wide(wide);
+    }
     loop {
         let mut execs = l.masks_in_order();
         let mut cond = l.paths(&mut execs)?;
@@ -1001,38 +1230,6 @@ pub(crate) fn structure_wide(
     }
 }
 
-fn helped(program: &Program) -> Result<HashSet<usize>, ShaderError> {
-    let kept = program.blocks.iter().flat_map(|b| &b.insts).any(|i| {
-        matches!(i.name(), "s_wqm_b32" | "s_wqm_b64")
-            && matches!(&i.fields, Fields::Sop { src, .. }
-                if !matches!(src.first(), Some(&Operand::Scalar { code, .. }) if code == EXEC))
-    });
-    if !kept {
-        return Ok(HashSet::new());
-    }
-    let mut l = Lanes::new(program)?;
-    loop {
-        let mut execs = l.masks_in_order();
-        let cond = l.paths(&mut execs)?;
-        let (wrong, new_derived) = l.check_joins(&cond);
-        if l.b.overflow {
-            return Err(TOO_LARGE);
-        }
-        let found = if wrong.is_empty() && new_derived.is_empty() {
-            l.helped_now()
-        } else {
-            Vec::new()
-        };
-        if wrong.is_empty() && new_derived.is_empty() && found.is_empty() {
-            return Ok(l.helped);
-        }
-        l.unresolved.extend(wrong);
-        l.derived_phis.extend(new_derived);
-        l.helped.extend(found);
-        l.reset();
-    }
-}
-
 /// A lane mask by the values of its low and high dword (both the low one in
 /// wave32).
 type Key = (Value, Value);
@@ -1044,25 +1241,40 @@ enum HalfTerm {
     Const(u32),
 }
 
+#[derive(Clone, Copy)]
+enum DefLoc {
+    None,
+    Inst(u32, u32),
+    Phi(u32, u32),
+}
+
+// Dead blocks may retain stale SSA values. Preserve the original separate
+// definition and phi namespaces for these exceptional programs.
+enum DefTables {
+    Dense(Vec<DefLoc>),
+    Sparse {
+        defs: Map<Value, (usize, usize)>,
+        phis: Map<Value, (usize, usize)>,
+    },
+}
+
 struct Lanes<'a> {
     p: &'a Program,
-    within: HashSet<Key>,
+    within: Set<Key>,
     order: Vec<usize>,
     /// Reverse-postorder index per block.
     index: Vec<usize>,
-    /// Immediate dominator per reachable block (`idom[entry] == Some(entry)`).
-    idom: Vec<Option<usize>>,
+    /// Immediate dominator per reachable block (`idom[entry] == entry`, unreachable `usize::MAX`).
+    idom: Vec<usize>,
     /// Per block, in predecessor order: (block, over its taken edge).
     incoming: Vec<Vec<(usize, bool)>>,
-    /// Block and instruction index writing each value.
-    defs: Map<Value, (usize, usize)>,
-    /// Block and index of each phi value.
-    phis: Map<Value, (usize, usize)>,
+    /// Direct-indexed definition location (instruction or phi) per SSA `Value`.
+    locs: DefTables,
     /// Mask joins found wrong when resolved to a constant: atoms instead.
-    unresolved: HashSet<Value>,
+    unresolved: Set<Value>,
     /// Phi ids whose joins depend on EXEC or VALU results (including along
     /// back edges), carried across resets so their joins stay in `masks`.
-    derived_phis: HashSet<Value>,
+    derived_phis: Set<Value>,
     b: Bools,
     /// Masks derived from EXEC and VALU results.
     masks: Map<Key, Bool>,
@@ -1081,7 +1293,7 @@ struct Lanes<'a> {
     /// [`Atom::Phi`] joins created in the current pass, resolved in
     /// `check_joins` and exported in `finish`.
     phi_joins: Vec<PhiJoin>,
-    phi_join_ids: HashSet<Value>,
+    phi_join_ids: Set<Value>,
     /// Partner `Key` associated with each `Atom::Phi(id)` so two pairs sharing
     /// one phi dword with different partners never alias the same atom.
     phi_join_keys: Map<Value, Key>,
@@ -1092,11 +1304,13 @@ struct Lanes<'a> {
     /// See [`Structured::wide`].
     wide: HashSet<usize>,
     helped: HashSet<usize>,
+    wide_flags: Vec<bool>,
+    helped_flags: Vec<bool>,
     whole: bool,
     runs: Vec<Vec<Bool>>,
     /// SCC values of [`Self::scc_lane`] that are set when EVERY lane's bit is (`s_cmp_eq` of
     /// two masks: "no lane differs"); the others are set when some lane's is.
-    scc_every: HashSet<Value>,
+    scc_every: Set<Value>,
     /// See [`Structured::wave_any`].
     wave_any: Vec<Option<bool>>,
 }
@@ -1140,33 +1354,87 @@ impl<'a> Lanes<'a> {
         for (i, &b) in order.iter().enumerate() {
             index[b] = i;
         }
-        check_reducible(p, &order, &index)?;
+        let idom = crate::ir::idoms(blocks, &order, &index);
+        if let Some(&entry) = order.first() {
+            for &b in &order {
+                for s in blocks[b].exit.successors() {
+                    if index[s] > index[b] {
+                        continue;
+                    }
+                    let mut d = b;
+                    while d != s && d != entry {
+                        d = idom[d];
+                    }
+                    if d != s {
+                        return Err(ShaderError::Unsupported {
+                            offset: blocks[b].offset,
+                            what: "irreducible control flow",
+                        });
+                    }
+                }
+            }
+        }
         let mut incoming = vec![Vec::new(); blocks.len()];
-        let (mut defs, mut phis) = (Map::default(), Map::default());
+        let mut max_val = 0usize;
+        let mut sparse = order.len() != blocks.len();
+        // Live-ins belong to the value domain. Never size a dense table from NONE.
+        for value in p.inputs.iter().map(|&(_, v)| v).chain(
+            blocks.iter().flat_map(|block| {
+                block.phis.iter().map(|phi| phi.value).chain(
+                    block.insts.iter().flat_map(|inst| inst.writes.iter().map(|&(_, v)| v)),
+                )
+            }),
+        ) {
+            if value.0 == u32::MAX {
+                sparse = true;
+            } else {
+                max_val = max_val.max(value.0 as usize + 1);
+            }
+        }
+        let mut locs = if sparse {
+            DefTables::Sparse {
+                defs: Map::default(),
+                phis: Map::default(),
+            }
+        } else {
+            DefTables::Dense(vec![DefLoc::None; max_val])
+        };
         for (b, block) in blocks.iter().enumerate() {
             for (k, s) in block.exit.successors().into_iter().enumerate() {
                 incoming[s].push((b, k == 0));
             }
             for (i, phi) in block.phis.iter().enumerate() {
-                phis.insert(phi.value, (b, i));
+                match &mut locs {
+                    DefTables::Dense(slots) => {
+                        slots[phi.value.0 as usize] = DefLoc::Phi(b as u32, i as u32);
+                    }
+                    DefTables::Sparse { phis, .. } => {
+                        phis.insert(phi.value, (b, i));
+                    }
+                }
             }
             for (i, inst) in block.insts.iter().enumerate() {
                 for &(_, v) in &inst.writes {
-                    defs.insert(v, (b, i));
+                    match &mut locs {
+                        DefTables::Dense(slots) => {
+                            slots[v.0 as usize] = DefLoc::Inst(b as u32, i as u32);
+                        }
+                        DefTables::Sparse { defs, .. } => {
+                            defs.insert(v, (b, i));
+                        }
+                    }
                 }
             }
         }
-        let idom = compute_idoms(&order, &index, &incoming);
         Ok(Lanes {
             p,
             order,
             index,
             idom,
             incoming,
-            defs,
-            phis,
-            unresolved: HashSet::new(),
-            derived_phis: HashSet::new(),
+            locs,
+            unresolved: Set::default(),
+            derived_phis: Set::default(),
             b: Bools::new(),
             masks: Map::default(),
             other: Map::default(),
@@ -1175,18 +1443,81 @@ impl<'a> Lanes<'a> {
             scc_lane: Map::default(),
             joins: Vec::new(),
             phi_joins: Vec::new(),
-            phi_join_ids: HashSet::new(),
+            phi_join_ids: Set::default(),
             phi_join_keys: Map::default(),
             first: vec![Bool::FALSE; blocks.len()],
             when: vec![None; blocks.len()],
             wide: HashSet::new(),
             helped: HashSet::new(),
+            wide_flags: vec![false; blocks.len()],
+            helped_flags: vec![false; blocks.len()],
             whole: false,
             runs: vec![Vec::new(); blocks.len()],
-            scc_every: HashSet::new(),
+            scc_every: Set::default(),
             wave_any: vec![None; blocks.len()],
-            within: HashSet::new(),
+            within: Set::default(),
         })
+    }
+
+    #[inline]
+    fn set_wide(&mut self, wide: &HashSet<usize>) {
+        self.wide = wide.clone();
+        self.wide_flags.fill(false);
+        for &b in &self.wide {
+            if let Some(slot) = self.wide_flags.get_mut(b) {
+                *slot = true;
+            }
+        }
+    }
+
+    #[inline]
+    fn add_helped(&mut self, found: &[usize]) {
+        for &b in found {
+            self.helped.insert(b);
+            if let Some(slot) = self.helped_flags.get_mut(b) {
+                *slot = true;
+            }
+        }
+    }
+
+    #[inline]
+    fn def_of(&self, v: Value) -> Option<(usize, usize)> {
+        match &self.locs {
+            DefTables::Dense(slots) => match slots.get(v.0 as usize).copied() {
+                Some(DefLoc::Inst(b, i)) => Some((b as usize, i as usize)),
+                _ => None,
+            },
+            DefTables::Sparse { defs, .. } => defs.get(&v).copied(),
+        }
+    }
+
+    #[inline]
+    fn phi_of(&self, v: Value) -> Option<(usize, usize)> {
+        match &self.locs {
+            DefTables::Dense(slots) => match slots.get(v.0 as usize).copied() {
+                Some(DefLoc::Phi(b, i)) => Some((b as usize, i as usize)),
+                _ => None,
+            },
+            DefTables::Sparse { phis, .. } => phis.get(&v).copied(),
+        }
+    }
+
+    #[inline]
+    fn def_block(&self, v: Value) -> Option<usize> {
+        match &self.locs {
+            DefTables::Dense(slots) => match slots.get(v.0 as usize).copied() {
+                Some(DefLoc::Inst(b, _) | DefLoc::Phi(b, _)) => Some(b as usize),
+                _ => None,
+            },
+            DefTables::Sparse { defs, phis } => {
+                defs.get(&v).or_else(|| phis.get(&v)).map(|&(b, _)| b)
+            }
+        }
+    }
+
+    #[inline]
+    fn has_phi(&self, v: Value) -> bool {
+        self.phi_of(v).is_some()
     }
 
     fn reset(&mut self) {
@@ -1213,10 +1544,8 @@ impl<'a> Lanes<'a> {
             if b == a {
                 return true;
             }
-            let Some(p) = self.idom[b] else {
-                return false;
-            };
-            if p == b {
+            let p = self.idom[b];
+            if p == usize::MAX || p == b {
                 return false;
             }
             b = p;
@@ -1226,10 +1555,12 @@ impl<'a> Lanes<'a> {
     fn lca_idom(&self, mut a: usize, mut b: usize) -> usize {
         while a != b {
             while self.index[a] > self.index[b] {
-                a = self.idom[a].expect("reachable dominator");
+                a = self.idom[a];
+                debug_assert_ne!(a, usize::MAX, "reachable dominator");
             }
             while self.index[b] > self.index[a] {
-                b = self.idom[b].expect("reachable dominator");
+                b = self.idom[b];
+                debug_assert_ne!(b, usize::MAX, "reachable dominator");
             }
         }
         a
@@ -1332,11 +1663,11 @@ impl<'a> Lanes<'a> {
 
     /// `c` narrowed by the branch at the end of `q` towards one successor.
     fn edge(&mut self, c: Bool, q: usize, taken: bool) -> Bool {
-        if self.wide.contains(&q) {
+        if self.wide_flags[q] {
             // the wave's decision: it says nothing about this lane's own bit
             return c;
         }
-        if self.helped.contains(&q) {
+        if self.helped_flags[q] {
             return match (self.when[q], self.wave_any[q]) {
                 (Some(w), Some(false)) if taken => self.b.and(c, w),
                 (Some(w), Some(true)) if !taken => {
@@ -1356,7 +1687,7 @@ impl<'a> Lanes<'a> {
     fn helped_now(&mut self) -> Vec<usize> {
         let mut found = Vec::new();
         for b in 0..self.p.blocks.len() {
-            if self.helped.contains(&b) {
+            if self.helped_flags[b] {
                 continue;
             }
             let (Some(when), Some(any)) = (self.when[b], self.wave_any[b]) else {
@@ -1373,11 +1704,15 @@ impl<'a> Lanes<'a> {
             if self.index[along] <= self.index[b] {
                 continue;
             }
-            let runs = self.runs[along].clone();
-            let kept = runs.iter().any(|&e| {
+            let mut kept = false;
+            for idx in 0..self.runs[along].len() {
+                let e = self.runs[along][idx];
                 let alone = self.b.alone(e);
-                self.b.and(e, apart) != Bool::FALSE && self.b.and(alone, apart) == Bool::FALSE
-            });
+                if self.b.and(e, apart) != Bool::FALSE && self.b.and(alone, apart) == Bool::FALSE {
+                    kept = true;
+                    break;
+                }
+            }
             if kept {
                 found.push(b);
             }
@@ -1390,20 +1725,22 @@ impl<'a> Lanes<'a> {
     fn check_joins(&mut self, cond: &[Bool]) -> (Vec<Value>, Vec<Value>) {
         let mut wrong = Vec::new();
         let mut new_derived = Vec::new();
-        let mut seen_derived = HashSet::new();
+        let mut seen_derived: Set<Value> = Set::default();
         let mut j = 0;
         let mut p = 0;
         // Checking an argument can resolve another join; it is checked too.
         while j < self.joins.len() || p < self.phi_joins.len() {
             while j < self.joins.len() {
-                let (block, id, value, was_derived) = (
+                let (block, id, value, was_derived, args_len) = (
                     self.joins[j].block,
                     self.joins[j].id,
                     self.joins[j].value,
                     self.joins[j].derived,
+                    self.joins[j].args.len(),
                 );
                 let mut failed = false;
-                for (n, a) in self.joins[j].args.clone().into_iter().enumerate() {
+                for n in 0..args_len {
+                    let a = self.joins[j].args[n];
                     let (q, taken) = self.incoming[block][n];
                     let e = self.edge(cond[q], q, taken);
                     let (m, d) = self.mask(a);
@@ -1427,8 +1764,13 @@ impl<'a> Lanes<'a> {
                 j += 1;
             }
             while p < self.phi_joins.len() {
-                let (id, was_derived) = (self.phi_joins[p].id, self.phi_joins[p].derived);
-                for a in self.phi_joins[p].args.clone() {
+                let (id, was_derived, args_len) = (
+                    self.phi_joins[p].id,
+                    self.phi_joins[p].derived,
+                    self.phi_joins[p].args.len(),
+                );
+                for n in 0..args_len {
+                    let a = self.phi_joins[p].args[n];
                     let (_, d) = self.mask(a);
                     if !was_derived
                         && d
@@ -1516,10 +1858,8 @@ impl<'a> Lanes<'a> {
         }
         let (mut active, div_loops) = self.compute_active(&exits);
         let looped = |l: &Self, v: Value| {
-            l.defs
-                .get(&v)
-                .or(l.phis.get(&v))
-                .is_none_or(|&(at, _)| div_loops.iter().any(|body| body[at]))
+            l.def_block(v)
+                .is_none_or(|at| div_loops.iter().any(|body| body[at]))
         };
         for &k in &self.within {
             if let Some(&m) = self.masks.get(&k)
@@ -1538,7 +1878,7 @@ impl<'a> Lanes<'a> {
         // so single-dword lowering refuses what reads it instead of taking the
         // other pair's lanes 32-63. `paired_masks` keeps exact `(lo, hi)` pairs
         // so pair-aware readers (`mask_bits`) still get each pair's exact bits.
-        let (mut high, mut split) = (Map::default(), HashSet::new());
+        let (mut high, mut split) = (Map::default(), Set::default());
         let keys = self.masks.keys().chain(self.other.keys());
         for &(lo, hi) in keys.chain(&self.seen) {
             if *high.entry(lo).or_insert(hi) != hi {
@@ -1591,10 +1931,7 @@ impl<'a> Lanes<'a> {
     }
 
     fn born(&self, v: Value) -> usize {
-        match (self.defs.get(&v), self.phis.get(&v)) {
-            (Some(&(b, _)), _) | (_, Some(&(b, _))) => self.index[b],
-            _ => 0,
-        }
+        self.def_block(v).map_or(0, |b| self.index[b])
     }
 
     fn exec(&mut self, inst: &Inst) -> Bool {
@@ -1632,7 +1969,7 @@ impl<'a> Lanes<'a> {
         }
         self.visiting.push(k);
         let p = self.p;
-        let (lo, hi) = (self.defs.get(&k.0).copied(), self.defs.get(&k.1).copied());
+        let (lo, hi) = (self.def_of(k.0), self.def_of(k.1));
         let def = |d: Option<(usize, usize)>| d.map(|(b, i)| &p.blocks[b].insts[i]);
         let exec_write = |d: Option<(usize, usize)>, v: Value| {
             def(d).is_some_and(|i| {
@@ -1662,7 +1999,7 @@ impl<'a> Lanes<'a> {
     }
 
     fn move_source(&self, mut value: Value) -> Value {
-        while let Some(&(b, i)) = self.defs.get(&value) {
+        while let Some((b, i)) = self.def_of(value) {
             let inst = &self.p.blocks[b].insts[i];
             let [(Reg::S(_), source)] = inst.reads.as_slice() else {
                 break;
@@ -1676,8 +2013,7 @@ impl<'a> Lanes<'a> {
     }
 
     fn same_inst_mask(&mut self, k: Key) -> Option<(Bool, bool)> {
-        let (Some(lo), Some(hi)) = (self.defs.get(&k.0).copied(), self.defs.get(&k.1).copied())
-        else {
+        let (Some(lo), Some(hi)) = (self.def_of(k.0), self.def_of(k.1)) else {
             return None;
         };
         if lo != hi {
@@ -1702,7 +2038,7 @@ impl<'a> Lanes<'a> {
     /// underlying value of a single dword without cancelling XOR trees.
     fn unmov32_plain(&self, mut v: Value) -> Value {
         for _ in 0..32 {
-            let Some(&(b, i)) = self.defs.get(&v) else {
+            let Some((b, i)) = self.def_of(v) else {
                 break;
             };
             let inst = &self.p.blocks[b].insts[i];
@@ -1745,7 +2081,7 @@ impl<'a> Lanes<'a> {
     /// non-negative 32-bit literals (`x >> 31 == 0`) are decoded so inline
     /// float constants (whose high dword is non-zero) are never misread.
     fn xor_operands32(&self, v: Value) -> Option<[HalfTerm; 2]> {
-        let &(b, i) = self.defs.get(&v)?;
+        let (b, i) = self.def_of(v)?;
         let inst = &self.p.blocks[b].insts[i];
         let is_64 = match inst.name() {
             "s_xor_b32" => false,
@@ -1822,9 +2158,8 @@ impl<'a> Lanes<'a> {
         add(init[1], &mut terms, &mut const_acc);
 
         let rank = |u: Value| -> (usize, usize) {
-            self.defs
-                .get(&u)
-                .map_or((0, 0), |&(b, i)| (self.index[b].saturating_add(1), i))
+            self.def_of(u)
+                .map_or((0, 0), |(b, i)| (self.index[b].saturating_add(1), i))
         };
 
         for _ in 0..32 {
@@ -1982,7 +2317,7 @@ impl<'a> Lanes<'a> {
         if let Some(HalfTerm::Const(c)) = self.xor_cancelled32(v) {
             return Some(c);
         }
-        let &(b, i) = self.defs.get(&v)?;
+        let (b, i) = self.def_of(v)?;
         let inst = &self.p.blocks[b].insts[i];
         let Fields::Sop { dst, src, imm, .. } = &inst.fields else {
             return None;
@@ -2065,7 +2400,7 @@ impl<'a> Lanes<'a> {
     /// low (`!high`) or high (`high`) dword.
     fn known_half_key(&self, v: Value, high: bool) -> Option<Key> {
         let p = self.p;
-        if let Some(&(b, i)) = self.defs.get(&v) {
+        if let Some((b, i)) = self.def_of(v) {
             let inst = &p.blocks[b].insts[i];
             for &(reg, w) in &inst.writes {
                 if w != v {
@@ -2103,7 +2438,7 @@ impl<'a> Lanes<'a> {
             }
         }
         // Unique tracked phi mask sharing this half.
-        if self.phis.contains_key(&v) {
+        if self.has_phi(v) {
             let mut found = None;
             for &k in self.masks.keys() {
                 if (!high && k.0 == v) || (high && k.1 == v) {
@@ -2139,7 +2474,7 @@ impl<'a> Lanes<'a> {
         if self.known_half_key(v, high).is_some() {
             return true;
         }
-        let Some(&(b, i)) = self.defs.get(&v) else {
+        let Some((b, i)) = self.def_of(v) else {
             return false;
         };
         let inst = &self.p.blocks[b].insts[i];
@@ -2205,7 +2540,7 @@ impl<'a> Lanes<'a> {
         if let Some(k) = self.known_half_key(v, high) {
             return Some((self.masks[&k], true));
         }
-        let &(b, i) = self.defs.get(&v)?;
+        let (b, i) = self.def_of(v)?;
         let inst = &self.p.blocks[b].insts[i];
         let Fields::Sop { dst, src, .. } = &inst.fields else {
             return None;
@@ -2330,26 +2665,26 @@ impl<'a> Lanes<'a> {
 
     fn phi_parts(&self, k: Key) -> Option<(usize, Value, Vec<Key>)> {
         let p = self.p;
-        let (lo, hi) = (self.phis.get(&k.0).copied(), self.phis.get(&k.1).copied());
-        let def_block = |v: Value| {
-            self.defs
-                .get(&v)
-                .map(|&(b, _)| b)
-                .or_else(|| self.phis.get(&v).map(|&(b, _)| b))
-        };
+        let (lo, hi) = (self.phi_of(k.0), self.phi_of(k.1));
         let (block, use_lo, use_hi) = match (lo, hi) {
             (Some((a, _)), Some((b, _))) if a == b => (a, lo, hi),
             (Some((a, _)), Some((b, _))) if self.dominates(a, b) => (b, None, hi),
             (Some((a, _)), Some((b, _))) if self.dominates(b, a) => (a, lo, None),
             (Some(_), Some(_)) => return None,
             (Some((a, _)), None) => {
-                if def_block(k.1).is_some_and(|db| db == a || !self.dominates(db, a)) {
+                if self
+                    .def_block(k.1)
+                    .is_some_and(|db| db == a || !self.dominates(db, a))
+                {
                     return None;
                 }
                 (a, lo, None)
             }
             (None, Some((b, _))) => {
-                if def_block(k.0).is_some_and(|db| db == b || !self.dominates(db, b)) {
+                if self
+                    .def_block(k.0)
+                    .is_some_and(|db| db == b || !self.dominates(db, b))
+                {
                     return None;
                 }
                 (b, None, hi)
@@ -2625,7 +2960,7 @@ impl<'a> Lanes<'a> {
     /// with EXEC empty. A read inside the loop or behind another way out of it sees a
     /// join of this value, not the value itself.
     fn clear_after_loop(&self, scc: Value) -> bool {
-        let Some(&(b, i)) = self.defs.get(&scc) else {
+        let Some((b, i)) = self.def_of(scc) else {
             return false;
         };
         let block = &self.p.blocks[b];
@@ -2675,7 +3010,7 @@ impl<'a> Lanes<'a> {
                         && code != NULL
                         && let Some(k) = self.key(|r| inst.read(r), code)
                     {
-                        let phi = self.phis.contains_key(&k.0) || self.phis.contains_key(&k.1);
+                        let phi = self.has_phi(k.0) || self.has_phi(k.1);
                         takes_mask |= self.masks.contains_key(&k)
                             || ((phi || self.has_split_mask(k)) && self.mask(k).1);
                     }
@@ -2781,10 +3116,7 @@ impl<'a> Lanes<'a> {
                         }
                     } else {
                         let (r0, r1) = (self.unmov32(k.0), self.unmov32(k.1));
-                        if !self.phis.contains_key(&r0)
-                            && !self.phis.contains_key(&r1)
-                            && self.has_split_mask(k)
-                        {
+                        if !self.has_phi(r0) && !self.has_phi(r1) && self.has_split_mask(k) {
                             self.mask(k);
                         } else {
                             self.seen.push(k);
@@ -3012,7 +3344,7 @@ impl<'a> Lanes<'a> {
                 let LaneExit::Branch { when, .. } = *e else {
                     continue;
                 };
-                if self.wide.contains(&d)
+                if self.wide_flags[d]
                     || self
                         .b
                         .support(when)
@@ -3096,10 +3428,11 @@ impl<'a> Lanes<'a> {
                     if div_loops.iter().all(|body| body[cur] == body[b]) {
                         b_doms.push(cur);
                     }
-                    match self.idom[cur] {
-                        Some(p) if p != cur => cur = p,
-                        _ => break,
+                    let p = self.idom[cur];
+                    if p == usize::MAX || p == cur {
+                        break;
                     }
+                    cur = p;
                 }
                 // 2. Either `u` dominates `b`, or some dominator `m` of `b` (after `u`)
                 //    strictly post-dominates `u`.
@@ -3198,7 +3531,7 @@ impl<'a> Lanes<'a> {
         let mut exec_narrow: Map<Key, Vec<(usize, usize)>> = Map::default();
         if has_pdom {
             for &d in &self.order {
-                if self.wide.contains(&d) {
+                if self.wide_flags[d] {
                     continue;
                 }
                 let Some(last) = p.blocks[d].insts.last() else {
@@ -3263,9 +3596,8 @@ impl<'a> Lanes<'a> {
             }
             if let Some((block, id, args)) = self.phi_parts(k) {
                 let is_exec_phi = self
-                    .phis
-                    .get(&id)
-                    .is_some_and(|&(b, i)| p.blocks[b].phis[i].reg == Reg::S(EXEC));
+                    .phi_of(id)
+                    .is_some_and(|(b, i)| p.blocks[b].phis[i].reg == Reg::S(EXEC));
                 if is_exec_phi {
                     owner.insert(k, Owner::Block(block));
                 } else {
@@ -3274,26 +3606,18 @@ impl<'a> Lanes<'a> {
                 }
                 continue;
             }
-            match (self.defs.get(&k.0).copied(), self.defs.get(&k.1).copied()) {
+            match (self.def_of(k.0), self.def_of(k.1)) {
                 (Some(a), Some(b)) if a == b => {
                     owner.insert(k, Owner::Empty);
                     inst_keys.entry(a).or_default().push(k);
                 }
-                (None, None) if !self.phis.contains_key(&k.0) && !self.phis.contains_key(&k.1) => {
+                (None, None) if !self.has_phi(k.0) && !self.has_phi(k.1) => {
                     // External input other than entry EXEC: arbitrary bits.
                     owner.insert(k, Owner::Top);
                 }
                 _ if p.wave64 => {
-                    let b0 = self
-                        .defs
-                        .get(&k.0)
-                        .map(|&(b, _)| b)
-                        .or_else(|| self.phis.get(&k.0).map(|&(b, _)| b));
-                    let b1 = self
-                        .defs
-                        .get(&k.1)
-                        .map(|&(b, _)| b)
-                        .or_else(|| self.phis.get(&k.1).map(|&(b, _)| b));
+                    let b0 = self.def_block(k.0);
+                    let b1 = self.def_block(k.1);
                     let def_b = match (b0, b1) {
                         (Some(a), Some(b)) => self.lca_idom(a, b),
                         (Some(a), None) | (None, Some(a)) => a,
@@ -3386,7 +3710,9 @@ impl<'a> Lanes<'a> {
                                 if block == entry {
                                     Owner::Top
                                 } else {
-                                    Owner::Block(self.lca_idom(u, self.idom[block].unwrap()))
+                                    let p = self.idom[block];
+                                    debug_assert_ne!(p, usize::MAX);
+                                    Owner::Block(self.lca_idom(u, p))
                                 }
                             }
                         };
@@ -3632,12 +3958,7 @@ impl<'a> Lanes<'a> {
 
         let mut active = HashSet::new();
         for &k in self.masks.keys() {
-            let def_b = self
-                .defs
-                .get(&k.0)
-                .map(|&(b, _)| b)
-                .or_else(|| self.phis.get(&k.0).map(|&(b, _)| b))
-                .unwrap_or(entry);
+            let def_b = self.def_block(k.0).unwrap_or(entry);
             let o = effective_owner(def_b, k, &owner, &mut lanes_arrive);
             let ok = match o {
                 Owner::Empty => true,
@@ -3652,76 +3973,183 @@ impl<'a> Lanes<'a> {
     }
 }
 
-fn compute_idoms(
-    order: &[usize],
-    index: &[usize],
-    incoming: &[Vec<(usize, bool)>],
-) -> Vec<Option<usize>> {
-    let mut idom = vec![None; index.len()];
-    let Some(&entry) = order.first() else {
-        return idom;
-    };
-    idom[entry] = Some(entry);
-    let intersect = |mut a: usize, mut b: usize, idom: &[Option<usize>]| {
-        while a != b {
-            while index[a] > index[b] {
-                a = idom[a].unwrap();
-            }
-            while index[b] > index[a] {
-                b = idom[b].unwrap();
-            }
-        }
-        a
-    };
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for &b in &order[1..] {
-            let mut new_idom = None;
-            for &(p, _) in &incoming[b] {
-                if idom[p].is_some() {
-                    new_idom = Some(match new_idom {
-                        None => p,
-                        Some(d) => intersect(p, d, &idom),
-                    });
-                }
-            }
-            if new_idom != idom[b] {
-                idom[b] = new_idom;
-                changed = true;
-            }
-        }
-    }
-    idom
-}
-
 const TOO_LARGE: ShaderError = ShaderError::Isa {
     offset: 0,
     reason: "lane conditions too large",
 };
-
-/// `ir::build` splits irreducible loops; checked again because everything
-/// here assumes a reducible graph.
-fn check_reducible(p: &Program, order: &[usize], index: &[usize]) -> Result<(), ShaderError> {
-    match crate::ir::irreducible_edge(&p.blocks, order, index) {
-        Some((from, _)) => Err(ShaderError::Unsupported {
-            offset: p.blocks[from].offset,
-            what: "irreducible control flow",
-        }),
-        None => Ok(()),
-    }
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ir;
 
+    /// A 22-layer parity diamond: 2^22 tree paths (past `MAX_MEET`, where
+    /// `meet` answers "maybe") but ~60 diagram nodes, which the exact checks
+    /// decide. (5485daf7)
+    #[test]
+    fn sat_under_atoms_and_implies_atom_handle_deep_diamonds() {
+        let mut b = Bools::new();
+        let mut parity = Bool::TRUE;
+        for i in 0..22u32 {
+            let x = b.atom(Atom::Lane(Value(i + 1)), i as usize);
+            let y = b.atom(Atom::Lane(Value(i + 100)), i as usize);
+            let eq = b.xor(x, y);
+            parity = b.and(parity, eq);
+        }
+        let phi_atom = Atom::Phi(Value(999));
+        let phi = b.atom(phi_atom, 50);
+        let not_phi = b.not(phi);
+        let deep = b.and(parity, not_phi);
+        // (5485daf7's tree's `meet` gave up here; this tree's checks late
+        // variables first and decides it: both must agree.)
+        assert!(!b.meet(&[(deep, true), (phi, true)]));
+        let fix_true = HashMap::from([(phi_atom, true)]);
+        let fix_false = HashMap::from([(phi_atom, false)]);
+        assert!(!b.sat_under_atoms(deep, true, &fix_true));
+        assert!(b.sat_under_atoms(deep, true, &fix_false));
+        assert!(b.implies_atom(deep, phi_atom, false));
+        assert!(!b.implies_atom(deep, phi_atom, true));
+        let other = Atom::Lane(Value(777));
+        assert!(!b.implies_atom(deep, other, true));
+        assert!(b.implies_atom(Bool::FALSE, phi_atom, true));
+        assert!(!b.implies_atom(Bool::TRUE, phi_atom, true));
+    }
+
+
+    /// The traversal-loop shape `sat_with` exists for: a loop under an inner
+    /// `if` (entry EXEC = J1 ∧ c) inside the then-side of an outer `if` whose
+    /// else-side reads (guard = s ∧ ¬J2), with the mask joins J1 and J2 both
+    /// equal to the then-mask M = s ∧ t. Free, the joins let the two meet;
+    /// standing for M they can't.
+    #[test]
+    fn sat_with_substituted_joins_separates_then_and_else_lanes() {
+        let mut b = Bools::new();
+        let s = b.atom(Atom::Lane(Value(1)), 0);
+        let t = b.atom(Atom::Lane(Value(2)), 0);
+        let c = b.atom(Atom::Lane(Value(3)), 0);
+        let d = b.atom(Atom::Lane(Value(4)), 0);
+        let (j1_atom, j2_atom) = (Atom::Phi(Value(10)), Atom::Phi(Value(11)));
+        let j1 = b.atom(j1_atom, 1);
+        let j2 = b.atom(j2_atom, 2);
+        let m = b.and(s, t);
+        let entry = b.and(j1, c);
+        let not_j2 = b.not(j2);
+        let read = b.and(s, not_j2);
+        let terms = [(read, true), (entry, true)];
+
+        let none = HashMap::new();
+        assert_eq!(b.sat_with(&terms, &none, 1 << 16), Some(true), "free joins can meet");
+        let collapsed = HashMap::from([(j1_atom, Fact::Equals(m)), (j2_atom, Fact::Equals(m))]);
+        assert_eq!(b.sat_with(&terms, &collapsed, 1 << 16), Some(false), "then vs else lanes");
+
+        // If the else-side join only covered part of the then-mask (M ∧ d),
+        // then-lanes with !d would also run the else-side: must overlap.
+        let partial = b.and(m, d);
+        let wrong = HashMap::from([(j1_atom, Fact::Equals(m)), (j2_atom, Fact::Equals(partial))]);
+        assert_eq!(b.sat_with(&terms, &wrong, 1 << 16), Some(true));
+
+        // Only "the join lies within M" for the else-side join proves nothing
+        // about its complement: the else-side may still hold then-lanes.
+        let within = HashMap::from([(j1_atom, Fact::Equals(m)), (j2_atom, Fact::WithinAny(vec![m]))]);
+        assert_eq!(b.sat_with(&terms, &within, 1 << 16), Some(true));
+
+        // A fact's atom only below the top of a term still counts.
+        let not_s = b.not(s);
+        let s_and_j1 = b.and(s, j1);
+        let to_not_s = HashMap::from([(j1_atom, Fact::Equals(not_s))]);
+        assert_eq!(b.sat_with(&[(s_and_j1, true)], &to_not_s, 1 << 16), Some(false));
+        assert_eq!(b.sat_with(&[(s_and_j1, true)], &none, 1 << 16), Some(true));
+    }
+
+
+    /// `WithinAny`: a lane in the atom is in one of the listed conditions, so
+    /// a term that needs the atom and excludes all of them can't hold; with
+    /// one condition left open it can. Empty: the atom never holds.
+    #[test]
+    fn sat_with_within_any_rules_out_lanes_outside_every_edge() {
+        let mut b = Bools::new();
+        let e1 = b.atom(Atom::Lane(Value(1)), 0);
+        let e2 = b.atom(Atom::Lane(Value(2)), 0);
+        let j_atom = Atom::Phi(Value(10));
+        let j = b.atom(j_atom, 1);
+        let ne1 = b.not(e1);
+        let ne2 = b.not(e2);
+        let t = b.and(j, ne1);
+        let outside_both = b.and(t, ne2);
+        let facts = HashMap::from([(j_atom, Fact::WithinAny(vec![e1, e2]))]);
+        assert_eq!(b.sat_with(&[(outside_both, true)], &facts, 1 << 16), Some(false));
+        assert_eq!(b.sat_with(&[(t, true)], &facts, 1 << 16), Some(true));
+        assert_eq!(b.sat_with(&[(outside_both, true)], &HashMap::new(), 1 << 16), Some(true));
+        let never = HashMap::from([(j_atom, Fact::WithinAny(Vec::new()))]);
+        assert_eq!(b.sat_with(&[(j, true)], &never, 1 << 16), Some(false));
+        // Not holding is unconstrained.
+        let nj = b.not(j);
+        assert_eq!(b.sat_with(&[(nj, true)], &never, 1 << 16), Some(true));
+    }
+
+
+    /// `sat_with` answers `None`, never a guess, when its case splits run out;
+    /// facts may chain (an equality naming another fact's atom).
+    #[test]
+    fn sat_with_refuses_rather_than_guesses() {
+        let mut b = Bools::new();
+        let s = b.atom(Atom::Lane(Value(1)), 0);
+        let j1_atom = Atom::Phi(Value(10));
+        let j2_atom = Atom::Phi(Value(11));
+        let j1 = b.atom(j1_atom, 1);
+        let j2 = b.atom(j2_atom, 2);
+        let both = b.and(s, j1);
+        assert_eq!(b.sat_with(&[(both, true)], &HashMap::new(), 0), None);
+        assert_eq!(b.sat_with(&[(both, true)], &HashMap::new(), 2), Some(true));
+        // j1 = j2 ∧ s and j2 = !s: j1 never holds.
+        let not_s = b.not(s);
+        let j2_and_s = b.and(j2, s);
+        let chain = HashMap::from([
+            (j1_atom, Fact::Equals(j2_and_s)),
+            (j2_atom, Fact::Equals(not_s)),
+        ]);
+        assert_eq!(b.sat_with(&[(j1, true)], &chain, 1 << 16), Some(false));
+        // Constant terms need no split at all.
+        assert_eq!(b.sat_with(&[(Bool::TRUE, true)], &HashMap::new(), 0), Some(true));
+        assert_eq!(b.sat_with(&[(Bool::TRUE, false)], &HashMap::new(), 0), Some(false));
+    }
+
+
     const S_ENDPGM: u32 = 0xBF81_0000;
 
     fn build(words: &[u32], wave64: bool) -> Program {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         ir::build(&code, wave64, 256).unwrap()
+    }
+
+    #[test]
+    fn dead_ssa_values_keep_both_definition_namespaces() {
+        let mut p = build(&[0xBE82_0380, S_ENDPGM], false);
+        let v = Value(123);
+        let mut dead = p.blocks[0].clone();
+        dead.preds.clear();
+        dead.phis.clear();
+        dead.exit = Exit::End;
+        dead.insts[0].writes = vec![(Reg::S(2), v)];
+        p.blocks[0].phis.push(ir::Phi {
+            reg: Reg::S(2),
+            value: v,
+            args: Vec::new(),
+        });
+        p.blocks.push(dead);
+        let l = Lanes::new(&p).unwrap();
+        assert_eq!(l.def_of(v), Some((1, 0)));
+        assert_eq!(l.phi_of(v), Some((0, 0)));
+        assert_eq!(l.def_block(v), Some(1));
+        assert!(l.has_phi(v));
+    }
+
+    #[test]
+    fn none_ssa_value_does_not_size_dense_table() {
+        let mut p = build(&[0xBE82_0380, S_ENDPGM], false);
+        p.inputs.push((Reg::S(2), Value(u32::MAX)));
+        let l = Lanes::new(&p).unwrap();
+        assert!(matches!(l.locs, DefTables::Sparse { .. }));
     }
 
     fn guarded(s: &Structured) -> usize {
@@ -4747,5 +5175,128 @@ mod tests {
         let cmp_lo = p.blocks[0].insts[0].write(Reg::S(2)).unwrap();
         let out_lo = p.blocks[0].insts[1].write(Reg::S(4)).unwrap();
         assert_ne!(s.masks.get(&out_lo), s.masks.get(&cmp_lo));
+    }
+
+    #[test]
+    fn wave64_partial_exec_read_after_non_true_mask_tracks_active() {
+        // Wave64: `s_wqm_b32 s2, exec_lo` reads only the low dword of EXEC
+        // after `v_cmpx` narrowed EXEC to a non-TRUE mask. Reading partial EXEC
+        // has `key(..., EXEC) == None` in wave64 and resets `now` to `Some(TRUE)`
+        // so the subsequent independent mask `s[6:7]` enters `Structured::active`.
+        let words = [
+            0xD4C2_0004,
+            0x0202_0180, // v_cmp_eq_u32_e64 s[4:5], 0, v1
+            0x7DA4_0080, // v_cmpx_eq_u32 exec, 0, v0
+            0xBE82_097E, // s_wqm_b32 s2, exec_lo
+            0x8886_8004, // s_or_b64 s[6:7], s[4:5], 0
+            S_ENDPGM,
+        ];
+        let p = build(&words, true);
+        let s = structure(&p).unwrap();
+        let out_lo = p.blocks[0].insts[3].write(Reg::S(6)).unwrap();
+        assert!(
+            s.active.contains(&out_lo),
+            "wave64 independent mask after partial exec_lo read must stay active: {:?}",
+            s.active
+        );
+    }
+
+    #[test]
+    fn wave32_and_full_wave64_exec_reads_track_masks_and_guards() {
+        // Wave32: `s_wqm_b32 s2, exec_lo` forms a full key (`exec_lo` == full EXEC),
+        // so it preserves the narrowed `v_cmpx` mask in `s32.masks` rather than `TRUE`.
+        let w32 = [
+            0x7DA4_0080, // v_cmpx_eq_u32 exec, 0, v0
+            0xBE82_097E, // s_wqm_b32 s2, exec_lo
+            0x7E02_0280, // v_mov_b32 v1, 0
+            0x7E04_0280, // v_mov_b32 v2, 0
+            S_ENDPGM,
+        ];
+        let p32 = build(&w32, false);
+        let s32 = structure(&p32).unwrap();
+        let wqm_s2 = p32.blocks[0].insts[1].write(Reg::S(2)).unwrap();
+        assert_ne!(
+            s32.masks.get(&wqm_s2).copied(),
+            Some(Bool::TRUE),
+            "wave32 s_wqm_b32 s2, exec_lo must use full EXEC key, not TRUE"
+        );
+        assert!(s32.masks.contains_key(&wqm_s2));
+        assert!(s32.guards[0][2].is_some() && s32.guards[0][2] == s32.guards[0][3]);
+
+        // Wave64 full EXEC read (`s_and_b64 s[2:3], exec, s[4:5]`): preserves narrowed EXEC.
+        let w64_full = [
+            0xD4C2_0004,
+            0x0202_0180, // v_cmp_eq_u32_e64 s[4:5], 0, v1
+            0x7DA4_0080, // v_cmpx_eq_u32 exec, 0, v0
+            0x8782_047E, // s_and_b64 s[2:3], exec, s[4:5]
+            0x7E02_0280, // v_mov_b32 v1, 0
+            0x7E04_0280, // v_mov_b32 v2, 0
+            S_ENDPGM,
+        ];
+        let p64 = build(&w64_full, true);
+        let s64 = structure(&p64).unwrap();
+        let and_lo = p64.blocks[0].insts[2].write(Reg::S(2)).unwrap();
+        assert!(s64.masks.contains_key(&and_lo));
+        assert!(s64.guards[0][3].is_some() && s64.guards[0][3] == s64.guards[0][4]);
+    }
+
+    #[test]
+    fn kept_wqm_with_empty_helped_uses_fresh_bdd_state() {
+        // Program contains `s_wqm_b32 s20, s18` (forcing `needs_wqm_check`) and a branch
+        // with runs inside `along`, so `helped_now()` builds discovery BDD nodes,
+        // yet `helped` remains empty. Structuring must reset to fresh BDD state (`l = Lanes::new`).
+        let words = [
+            0xBE92_037E, // s_mov_b32 s18, exec_lo
+            0x7C28_04F2, // v_cmpx_gt_f32 exec_lo, 1.0, v2
+            0x8A12_7E12, // s_andn2_b32 s18, s18, exec_lo
+            0xBF84_0004, // s_cbranch_scc0 -> skip
+            0xBE94_0912, // s_wqm_b32 s20, s18 (kept, does not alter exec)
+            0x7E0E_0280, // v_mov_b32 v7, 0 (triggers runs[along])
+            0xBF81_0000, // s_endpgm
+            // skip:
+            0xBEFE_0312, // s_mov_b32 exec_lo, s18
+            S_ENDPGM,
+        ];
+        let p = build(&words, false);
+        let s = structure(&p).unwrap();
+        assert!(s.helped.is_empty());
+        // Compare against skipping WQM discovery (`wide` non-empty with sentinel 999):
+        // exact BDD node table length matches fresh structuring without discovery residue.
+        assert_eq!(
+            s.bools.nodes.len(),
+            structure_wide(&p, &HashSet::from([999]))
+                .unwrap()
+                .bools
+                .nodes
+                .len(),
+            "empty helped WQM path must match fresh BDD node table length"
+        );
+    }
+
+    #[test]
+    fn kept_wqm_with_nonempty_helped_marks_whole_and_helped() {
+        let words = [
+            0xBE92_037E, // s_mov_b32 s18, exec_lo
+            0xBEFE_097E, // s_wqm_b32 exec_lo, exec_lo
+            0xBE96_037E, // s_mov_b32 s22, exec_lo
+            0x7C28_04F2, // v_cmpx_gt_f32 exec_lo, 1.0, v2
+            0x8A12_7E12, // s_andn2_b32 s18, s18, exec_lo
+            0xBF84_0003, // s_cbranch_scc0 -> kill (3 words forward)
+            0xBE94_0912, // s_wqm_b32 s20, s18
+            0x877E_1416, // s_and_b32 exec_lo, s22, s20
+            0x060E_0502, // v_add_f32 v7, v2, v2
+            0xBF81_0000, // s_endpgm
+            // kill:
+            0x877E_127E, // s_and_b32 exec_lo, exec_lo, s18
+            0xBEFE_0312, // s_mov_b32 exec_lo, s18
+            S_ENDPGM,
+        ];
+        let p = build(&words, false);
+        let s = structure(&p).unwrap();
+        assert!(
+            s.helped.contains(&0),
+            "branch 0 must be in Structured::helped: {:?}",
+            s.helped
+        );
     }
 }

@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from victory_launcher.core.commands import HostCommand, git_command
+from victory_launcher.core.run_conf import parse_conf_values
 
 # Where bug reports go. The RDNA 2/3 line becomes the main line of this repository.
 ISSUES_REPO = "lobomfz/VIctory-xmem"
@@ -38,9 +39,20 @@ _HIGHLIGHT_RE = re.compile(
     r"(unhandled exception|unhandled page fault|page fault|segmentation fault|sigsegv|sigabrt|"
     r"panicked at|\bpanic\b|fatal|device[_ ]lost|vk_error|gpu reset|ring \S+ timeout|"
     r"amdgpu.*(?:error|fault|timeout|reset)|out of memory|oom-kill|killed process|core dumped|"
-    r"\bstop:|the game is built from an older version|not enough free memory|^err:|\berror:)",
+    r"\bstop:|the game is built from an older version|not enough free memory|exited with code [1-9]|no game:|^err:|\berror:)",
     re.IGNORECASE,
 )
+
+
+_DRM_PANIC_REGISTRATION_RE = re.compile(
+    r"\[drm\]\s+Registered \d+ planes? with drm panic\s*$", re.IGNORECASE
+)
+
+
+_PLAY_EXIT_RE = re.compile(r"=== VIctory Play(?: \(gamescope\))? exited with code [1-9][0-9]* ===", re.IGNORECASE)
+
+
+_SYSRQ_HELP_RE = re.compile(r"(?:^|\s)sysrq:\s+HELP\s*:", re.IGNORECASE)
 
 
 @dataclass
@@ -85,7 +97,12 @@ def find_highlights(lines: Iterable[str], limit: int = MAX_HIGHLIGHTS) -> list[s
     out: list[str] = []
     for line in lines:
         clean = line.rstrip()
-        if not clean or not _HIGHLIGHT_RE.search(clean):
+        if (
+            not clean
+            or _DRM_PANIC_REGISTRATION_RE.search(clean)
+            or _SYSRQ_HELP_RE.search(clean)
+            or not _HIGHLIGHT_RE.search(clean)
+        ):
             continue
         key = re.sub(r"\d+", "#", clean)[:200]
         if key in seen:
@@ -180,6 +197,18 @@ def collect_report(
     if repo is None:
         repo_lines.append("No repository selected in the launcher.")
     else:
+        try:
+            runtime_config = parse_conf_values((repo / "run.conf").read_text(encoding="utf-8", errors="replace"))
+        except FileNotFoundError:
+            runtime_config = {}
+        except OSError:
+            runtime_config = None
+        if runtime_config is None:
+            summary["Proton override"] = "Unknown (run.conf unreadable)"
+        else:
+            summary["Proton override"] = runtime_config.get("PROTON") or (
+                "System Wine" if runtime_config.get("USE_SYSTEM_WINE") == "1" else "Auto-detect"
+            )
         repo_lines.append(f"Path:    {repo}")
         head = _run(runner, git_command(repo, "log", "-1", "--format=%h %s (%cI)"))
         branch = _run(runner, git_command(repo, "rev-parse", "--abbrev-ref", "HEAD"))
@@ -199,6 +228,7 @@ def collect_report(
 
     # --- Highlights from the logs (gathered first, written at the top) ---
     log_texts: list[tuple[str, str]] = []
+    newest_play: Path | None = None
     if repo is not None:
         run_dir = repo / "local" / "run"
         last = run_dir / "last.log"
@@ -225,7 +255,22 @@ def collect_report(
     highlight_src: list[str] = []
     for _name, text in log_texts:
         highlight_src.extend(text.splitlines())
-    highlight_src.extend(kernel_log.splitlines())
+    # The play filename uses the host's local time, as does journalctl --since.
+    # Preserve the full boot journal below, but only highlight current-session errors.
+    if newest_play is not None:
+        try:
+            start = _dt.datetime.strptime(newest_play.name, "play-%Y%m%d-%H%M%S.log")
+        except ValueError:
+            pass
+        else:
+            session_kernel_log = _run(
+                runner,
+                HostCommand(argv=("sh", "-c",
+                    'journalctl -k -b --no-pager -o short-iso --since "$1" 2>&1 | '
+                    "grep -iE 'amdgpu|drm|gpu|ring|oom|segfault' | tail -n 150",
+                    "sh", start.strftime("%Y-%m-%d %H:%M:%S"))),
+            )
+            highlight_src.extend(session_kernel_log.splitlines())
     highlights = [redact(h, home=home, user=user) for h in find_highlights(highlight_src)]
 
     # --- Assemble ---
@@ -297,11 +342,61 @@ def collect_report(
     return DiagnosticReport(text=text, summary=summary, highlights=highlights)
 
 
+_GPU_JOURNAL_RE = re.compile(
+    r"^(?P<time>\S+)\s+.*?\bkernel:\s+(?P<message>amdgpu\s+(?P<device>[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]):.*)$",
+    re.IGNORECASE,
+)
+_GPU_RESET_RE = re.compile(r"\b(?:ring\s+\S+\s+reset|starting\s+\S+\s+ring reset|GPU (?:smu )?mode1 reset|GPU reset|MODE1 reset)\b", re.IGNORECASE)
+_GPU_FAULT_RE = re.compile(r"\bpage fault\b", re.IGNORECASE)
+_GPU_TIMEOUT_RE = re.compile(r"\bring\s+\S+\s+timeout\b", re.IGNORECASE)
+
+
+def _gpu_incident_title(
+    first: str, highlights: Sequence[str], *, index: int | None = None
+) -> tuple[str, str]:
+    """Prefer a nearby fault/timeout on the same adapter over its recovery message."""
+    reset = _GPU_JOURNAL_RE.match(first)
+    if reset is None or not _GPU_RESET_RE.search(reset["message"]):
+        return first, first
+    try:
+        reset_at = _dt.datetime.fromisoformat(reset["time"])
+    except ValueError:
+        return first, first
+
+    if index is None:
+        index = next((i for i in range(len(highlights) - 1, -1, -1) if highlights[i] == first), 0)
+    fault = timeout = None
+    for line in reversed(highlights[:index]):
+        entry = _GPU_JOURNAL_RE.match(line)
+        if entry is None or entry["device"].lower() != reset["device"].lower():
+            continue
+        try:
+            age = (reset_at - _dt.datetime.fromisoformat(entry["time"])).total_seconds()
+        except (ValueError, TypeError):
+            continue
+        if not 0 <= age <= 10:
+            continue
+        if fault is None and _GPU_FAULT_RE.search(entry["message"]):
+            fault = (line, entry["message"])
+        if timeout is None and _GPU_TIMEOUT_RE.search(entry["message"]):
+            timeout = (line, entry["message"])
+    return fault or timeout or (first, reset["message"])
+
+
 def build_issue_url(report: DiagnosticReport, *, filename: str) -> str:
     """Prefilled 'new issue' URL: summary table and the first error lines; the file is attached by hand."""
     title = "Crash report: "
-    first = report.highlights[-1] if report.highlights else ""
-    title += (first[:80] + "…") if len(first) > 80 else (first or "describe what happened")
+    # a launcher exit status is a symptom; prefer an actual preceding error
+    first_idx, first = next(
+        (
+            (i, line)
+            for i in range(len(report.highlights) - 1, -1, -1)
+            if not _PLAY_EXIT_RE.fullmatch((line := report.highlights[i]).strip())
+        ),
+        (len(report.highlights) - 1, report.highlights[-1]) if report.highlights else (0, ""),
+    )
+    first, title_text = _gpu_incident_title(first, report.highlights, index=first_idx)
+    title += (title_text[:80] + "…") if len(title_text) > 80 else (title_text or "describe what happened")
 
     def body_for(n_highlights: int) -> str:
         rows = "\n".join(f"| {k} | {v.replace('|', '/')} |" for k, v in report.summary.items())
@@ -316,7 +411,10 @@ def build_issue_url(report: DiagnosticReport, *, filename: str) -> str:
             "",
         ]
         if n_highlights and report.highlights:
-            lines += ["### First error lines", "```", *report.highlights[-n_highlights:], "```", ""]
+            recent = report.highlights[-n_highlights:]
+            if first and first not in recent:
+                recent = [first, *recent[-(n_highlights - 1):]]
+            lines += ["### First error lines", "```", *recent, "```", ""]
         lines += [
             "### Diagnostic report",
             f"Drag `{filename}` (created by Xmemlauncher) into this box to attach it.",
@@ -328,6 +426,17 @@ def build_issue_url(report: DiagnosticReport, *, filename: str) -> str:
     for n in (10, 5, 2, 0):
         url = f"{ISSUES_NEW_URL}?" + urllib.parse.urlencode(
             {"title": title, "body": body_for(n), "labels": "bug"}, quote_via=urllib.parse.quote
+        )
+        if len(url) <= MAX_ISSUE_URL:
+            return url
+    # Keep the attachment prompt even when the summary itself is too long.
+    for prompt in (
+        f"Attach the diagnostic report `{filename}` here. Full system details are in the file.",
+        "Attach the diagnostic report created by Xmemlauncher here.",
+    ):
+        body = "### What happened\n\n### Diagnostic report\n" + prompt
+        url = f"{ISSUES_NEW_URL}?" + urllib.parse.urlencode(
+            {"title": title, "body": body, "labels": "bug"}, quote_via=urllib.parse.quote
         )
         if len(url) <= MAX_ISSUE_URL:
             return url

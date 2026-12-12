@@ -105,6 +105,11 @@ impl FenceRef {
 }
 
 #[cfg(windows)]
+impl Clone for FenceRef {
+    fn clone(&self)->Self { Self::new(self.as_this()) }
+}
+
+#[cfg(windows)]
 impl Drop for FenceRef {
     fn drop(&mut self) {
         release(self.0);

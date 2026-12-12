@@ -81,6 +81,8 @@ pub(crate) struct Shader {
     /// Quad sample mask variant of a pixel shader, made lazily on first use.
     #[cfg(windows)]
     quad: OnceLock<Option<Translated>>,
+    #[cfg(windows)]
+    coverage: OnceLock<Option<Arc<Shader>>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -149,6 +151,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 translated: OnceLock::new(),
                 #[cfg(windows)]
                 quad: OnceLock::new(),
+                #[cfg(windows)]
+                coverage: OnceLock::new(),
             })
         })
         .clone()
@@ -158,18 +162,26 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 #[cfg(windows)]
 pub(crate) struct Translated {
     pub(crate) host: victory_shader::emit::HostShader,
+    /// What became of its ray queries (`VICTORY_HW_RT=1`; empty without it):
+    /// the root slots its host structures are bound at ([`crate::hwrt`]).
+    pub(crate) ray_queries: victory_shader::emit::RayQueries,
     /// A compute program's threads in a group.
     pub(crate) threads: Option<[u32; 3]>,
     pub(crate) used: Vec<victory_shader::UsedResource>,
     pub(crate) tables: crate::draw::TablePlan,
-    /// Whether the shader's code can store to buffer memory ([`stores`]);
+    /// Whether the shader's code can store to buffer memory;
     /// true when its code is not known.
     pub(crate) stores: bool,
-    /// Whether the shader's code can store to any UAV (buffer or image,
-    /// [`stores_any_uav`]); true when its code is not known.
+    /// Whether the shader's code can store to any UAV (buffer or image);
+    /// true when its code is not known.
     pub(crate) writes_uav: bool,
-    /// Whether it can store through raw addresses ([`stores_by_address`]).
+    /// Whether it can store through raw addresses.
     pub(crate) stores_by_address: bool,
+    /// Whether a pixel shader carries any mandatory `1x1` VRS safety flag
+    /// (`FixedPosition`, `oMask`, `SampleCoverage`, sample/pull barycentrics,
+    /// `discard`/`KILL_ENABLE`, UAV stores/atomics, or POPS ordered sections).
+    /// Pure in-memory warm-cache metadata (zero shader-cache key impact).
+    pub(crate) ps_vrs_unsafe: bool,
 }
 
 #[cfg(windows)]
@@ -181,7 +193,7 @@ impl Shader {
             .get_or_init(|| {
                 let done = {
                     let _translation = crate::timeline::span("pipeline: translate a shader");
-                    translate(&self.container, false)
+                    translate(&self.container, false, false)
                 };
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
@@ -232,7 +244,7 @@ impl Shader {
                 let done = {
                     let _translation =
                         crate::timeline::span("pipeline: translate a quad-mask shader");
-                    translate(&self.container, true)
+                    translate(&self.container, true, false)
                 };
                 match &done {
                     Ok(t) => tracing::debug!(
@@ -252,6 +264,26 @@ impl Shader {
     }
 }
 
+#[cfg(windows)]
+fn coverage_shader(source: &Arc<Shader>) -> Option<Arc<Shader>> {
+    source.coverage.get_or_init(|| {
+        if source.stage != "pixel" || source.material_fields.is_some() || source.ambient.is_some()
+            || source.probe.is_some() || source.bake {
+            return None;
+        }
+        let translated = translate(&source.container, false, true).ok()?;
+        if translated.stores || translated.writes_uav || translated.stores_by_address {
+            return None;
+        }
+        Some(Arc::new(Shader {
+            stage: "pixel", hash: format!("{}-sample-coverage-v1", source.hash),
+            material_fields: None, container: Vec::new(), ambient: None, probe: None, bake: false,
+            translated: OnceLock::from(Some(translated)), quad: OnceLock::new(),
+            coverage: OnceLock::new(),
+        }))
+    }).clone()
+}
+
 /// Synthesised pixel stage for the quad mask variant of a depth/stencil-only
 /// pipeline (no title pixel shader).
 #[cfg(windows)]
@@ -266,12 +298,14 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
     let translated = OnceLock::new();
     let _ = translated.set(Some(Translated {
         host,
+        ray_queries: Default::default(),
         threads: None,
         used: Vec::new(),
         tables: crate::draw::TablePlan::new(&[], &[]),
         stores: false,
         writes_uav: false,
         stores_by_address: false,
+        ps_vrs_unsafe: true,
     }));
     Some(Arc::new(Shader {
         stage: "pixel",
@@ -283,11 +317,12 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         bake: false,
         translated,
         quad: OnceLock::new(),
+        coverage: OnceLock::new(),
     }))
 }
 
 #[cfg(windows)]
-fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> {
+fn translate(container: &[u8], quad_masked: bool, coverage: bool) -> Result<Translated, String> {
     use victory_shader::{Container, FourCC, HwStage};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -296,20 +331,33 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = if quad_masked {
+    let (host, ray_queries) = if coverage {
+        let translated = victory_shader::emit::translate_sample_coverage(container)
+            .map_err(|e| e.to_string());
+        let ray_queries = victory_shader::emit::take_ray_queries();
+        let host = translated?;
+        if ray_queries.found() != 0 {
+            return Err("sample coverage with ray-query behavior".into());
+        }
+        (host, ray_queries)
+    } else if quad_masked {
         crate::shader_cache::host_shader_quad_masked(container)?
     } else {
         crate::shader_cache::host_shader(container)?
     };
-    let stores = programs.is_empty() || programs.iter().any(stores);
-    let writes_uav = programs.is_empty() || programs.iter().any(stores_any_uav);
+    crate::hwrt::note_program(container, &ray_queries);
+    let (stores, writes_uav, stores_by_address) = classify_stores(&programs);
     let threads = programs.iter().find_map(|p| match &p.io {
         victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => {
             Some(cs.threads)
         }
         _ => None,
     });
-    let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
+    let ps_vrs_unsafe = if crate::vrs::mode() == crate::vrs::VrsMode::Off {
+        true
+    } else {
+        coverage || ps_vrs_unsafe(&programs)
+    };
     let used = programs
         .into_iter()
         .find(|p| {
@@ -323,12 +371,14 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
     let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
     Ok(Translated {
         host,
+        ray_queries,
         threads,
         used,
         tables,
         stores,
         writes_uav,
         stores_by_address,
+        ps_vrs_unsafe,
     })
 }
 
@@ -473,7 +523,7 @@ pub(crate) fn builder_runs() -> bool {
 /// (image instructions) and to the program's own scratch memory do not
 /// count: neither reaches a buffer's host copy. After upstream #413,
 /// which leaves scalar-memory stores out and counts image stores.
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 fn stores(program: &victory_shader::NativeProgram) -> bool {
     use victory_shader::gfx10::{Encoding, decode};
     let Ok(code) = decode(&program.code) else {
@@ -498,7 +548,7 @@ fn stores(program: &victory_shader::NativeProgram) -> bool {
 /// Whether a console program can store to any UAV (buffer OR image/texture) or
 /// has undecodable / indirect-jump code. Used to skip flushing UAV caches on
 /// read-only shader stages during Enhanced Barrier narrowing (`waits.rs`).
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 fn stores_any_uav(program: &victory_shader::NativeProgram) -> bool {
     use victory_shader::gfx10::{Encoding, decode};
     let Ok(code) = decode(&program.code) else {
@@ -525,7 +575,7 @@ fn stores_any_uav(program: &victory_shader::NativeProgram) -> bool {
 /// (`crate::memory`): a flat or global store or atomic, or code that does
 /// not decode. The programs that only walk ray-tracing structures do not,
 /// whatever they store through views.
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 fn stores_by_address(program: &victory_shader::NativeProgram) -> bool {
     use victory_shader::gfx10::{Encoding, decode};
     let Ok(code) = decode(&program.code) else {
@@ -536,6 +586,92 @@ fn stores_by_address(program: &victory_shader::NativeProgram) -> bool {
             && i.name().is_none_or(|n| {
                 (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
             })
+    })
+}
+
+/// Classify buffer, UAV and raw-address stores with a single decode per program.
+#[cfg(windows)]
+fn classify_stores(programs: &[victory_shader::NativeProgram]) -> (bool, bool, bool) {
+    use victory_shader::gfx10::{Encoding, decode};
+    if programs.is_empty() {
+        return (true, true, true);
+    }
+    let mut flags = (false, false, false);
+    for program in programs {
+        let Ok(code) = decode(&program.code) else {
+            return (true, true, true);
+        };
+        for i in &code {
+            match i.encoding {
+                Encoding::Mubuf
+                | Encoding::Mtbuf
+                | Encoding::Smem
+                | Encoding::Flat
+                | Encoding::Global
+                | Encoding::Mimg => {
+                    if i.name().is_none_or(|n| {
+                        (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
+                    }) {
+                        flags.1 = true;
+                        if i.encoding != Encoding::Mimg {
+                            flags.0 = true;
+                        }
+                        if matches!(i.encoding, Encoding::Flat | Encoding::Global) {
+                            flags.2 = true;
+                        }
+                    }
+                }
+                Encoding::Sop1 => {
+                    if i.name()
+                        .is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64"))
+                    {
+                        flags.0 = true;
+                        flags.1 = true;
+                    }
+                }
+                _ => {}
+            }
+            if flags == (true, true, true) {
+                return flags;
+            }
+        }
+    }
+    flags
+}
+
+/// Whether a pixel shader has any mandatory `1x1` VRS safety condition
+/// (evaluated purely from console stage metadata and GFX10 instructions without
+/// touching `victory-shader` or any shader cache key). Ambiguous/missing PS
+/// defaults conservatively to `true`.
+#[cfg(windows)]
+fn ps_vrs_unsafe(programs: &[victory_shader::NativeProgram]) -> bool {
+    use victory_shader::gfx10::{Fields, decode};
+    use victory_shader::{HwStage, native::StageIo};
+
+    let Some(ps) = programs.iter().find(|p| p.stage == HwStage::Ps) else {
+        return true;
+    };
+    let StageIo::Ps {
+        input_addr,
+        db_shader_control,
+        ..
+    } = &ps.io
+    else {
+        return true;
+    };
+    let writes_uav = classify_stores(std::slice::from_ref(ps)).1;
+    if crate::vrs::ps_header_vrs_unsafe(*input_addr, *db_shader_control, writes_uav, false) {
+        return true;
+    }
+    let Ok(code) = decode(&ps.code) else {
+        return true;
+    };
+    code.iter().any(|i| {
+        i.name() == Some("s_setreg_b32")
+            && matches!(
+                i.fields(ps.wave64),
+                Fields::Sop { imm: Some(imm), .. } if imm & 0x3F == crate::vrs::HW_REG_POPS_PACKER
+            )
     })
 }
 
@@ -554,6 +690,10 @@ struct Pipeline {
     /// Quad sample mask variant of its host pipeline, queued lazily on first use.
     #[cfg(windows)]
     quad: OnceLock<Arc<make::Pending>>,
+    #[cfg(windows)]
+    sample_masks: OnceLock<Box<[OnceLock<Arc<make::Pending>>; 256]>>,
+    #[cfg(windows)]
+    coverage_pipeline: OnceLock<Option<Arc<make::Pending>>>,
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
@@ -625,6 +765,39 @@ pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready_nonblocking(p.quad.get_or_init(|| make::shared_quad(base)))
 }
 
+/// A single pixel-frequency coverage variant per ordinary graphics pipeline.
+#[cfg(windows)]
+pub(crate) fn sample_coverage_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
+    if this.is_null() { return None; }
+    let p = pipeline(this);
+    let base = if let Some(n) = &p.native {
+        n.made.get()?.1.as_ref().ok()?
+    } else { &p.host };
+    make::ready_nonblocking(p.coverage_pipeline.get_or_init(|| {
+        make::Pending::coverage_of(base).map(Arc::new)
+    }).as_ref()?)
+}
+
+/// Static per-sample PSO variants for uniform effective MSAA masks.
+#[cfg(windows)]
+pub(crate) fn static_sample_pipeline<'a>(this: This, mask: u32) -> Option<&'a host::HostPipeline> {
+    if this.is_null() || mask > 255 {
+        return None;
+    }
+    let p = pipeline(this);
+    let base = if let Some(n) = &p.native {
+        n.made.get()?.1.as_ref().ok()?
+    } else {
+        &p.host
+    };
+    let slot = &p.sample_masks.get_or_init(|| Box::new(std::array::from_fn(|_| OnceLock::new())))[mask as usize];
+    if slot.get().is_none() {
+        let candidate = Arc::new(make::Pending::static_mask_of(base, mask)?);
+        let _ = slot.set(candidate);
+    }
+    make::ready_nonblocking(slot.get()?)
+}
+
 #[cfg(windows)]
 pub(crate) fn host_pipeline_for_dispatch<'a>(this: This) -> Option<&'a host::HostPipeline> {
     if this.is_null() {
@@ -655,6 +828,8 @@ pub(crate) fn create_native_graphics(
         packet: [0; 8],
         host: Arc::new(make::Pending::without_host()),
         quad: OnceLock::new(),
+        sample_masks: OnceLock::new(),
+        coverage_pipeline: OnceLock::new(),
         builder: false,
         native: Some(Box::new(NativeGraphics {
             key,
@@ -864,6 +1039,10 @@ fn hand_out(
         !builder && shaders.len() == 1 && shaders[0].stage == "compute",
     );
     #[cfg(windows)]
+    if host.graphics.is_some() && library::wanted_early(&make::quad_key(host.key())) {
+        make::early(&make::shared_quad(&host), false);
+    }
+    #[cfg(windows)]
     if builder {
         // Another stage: the group is looked at again at its next dispatch.
         let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
@@ -878,6 +1057,9 @@ fn hand_out(
         #[cfg(windows)]
         quad: OnceLock::new(),
         #[cfg(windows)]
+        sample_masks: OnceLock::new(),
+        #[cfg(windows)]
+        coverage_pipeline: OnceLock::new(),
         builder,
         #[cfg(windows)]
         native: None,
@@ -946,6 +1128,8 @@ pub(crate) fn create_probe(key: u64, iid: *const Iid, out: *mut This) -> HRESULT
         packet: [0; 8],
         host: Arc::new(make::Pending::without_host()),
         quad: OnceLock::new(),
+        sample_masks: OnceLock::new(),
+        coverage_pipeline: OnceLock::new(),
         builder: false,
         native: None,
         shaders: Vec::new(),
@@ -1180,6 +1364,63 @@ mod tests {
     use super::*;
     use crate::object::{S_OK, slot};
 
+    #[cfg(windows)]
+    #[test]
+    fn single_decode_store_differential() {
+        use victory_shader::{NativeProgram, HwStage};
+        use victory_shader::native::{StageIo, ComputeIo};
+        let program = |words: &[u32]| NativeProgram {
+            stage: HwStage::Cs, wave64: false, vgprs: 8,
+            layout: vec![], used: vec![],
+            io: StageIo::Cs(ComputeIo { rsrc2: 2, threads: [1,1,1] }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let legacy = |p: &[NativeProgram]| (
+            p.is_empty() || p.iter().any(stores),
+            p.is_empty() || p.iter().any(stores_any_uav),
+            p.is_empty() || p.iter().any(stores_by_address),
+        );
+        let cases: [(&[u32], (bool,bool,bool)); 5] = [
+            (&[0x7E02_0287, 0xBF81_0000], (false,false,false)),
+            (&[0xE070_1000, 0x8004_0200, 0xBF81_0000], (true,true,false)),
+            (&[0xE0C8_0000, 0x8002_0100, 0xBF81_0000], (true,true,false)),
+            (&[0xBE80_2008, 0xBF81_0000], (true,true,false)),
+            (&[0xE070_1000], (true,true,true)),
+        ];
+        assert_eq!(classify_stores(&[]), (true,true,true));
+        let mut count = 1;
+        for (words, expected) in cases {
+            let p = [program(words)];
+            assert_eq!(legacy(&p), expected);
+            assert_eq!(classify_stores(&p), expected);
+            count += 1;
+        }
+        // exercise all ordered combinations of known decoded cases
+        for (a, _) in cases {
+            for (b, _) in cases {
+                for (c, _) in cases {
+                    let p = [program(a), program(b), program(c)];
+                    assert_eq!(classify_stores(&p), legacy(&p));
+                    count += 1;
+                }
+            }
+        }
+        // cover diverse encoding/opcode combinations, including unknown and truncated
+        // instructions, against the actual legacy decoder and classification.
+        for prefix in [0xBE80_0000u32, 0xE000_0000, 0xE800_0000, 0xF000_0000,
+                       0xDC00_0000, 0xD800_0000, 0xF400_0000] {
+            for op in 0..128u32 {
+                let word = if prefix == 0xBE80_0000 { prefix | (op << 8) }
+                    else { prefix | (op << 18) };
+                let p = [program(&[word, 0x8000_0000, 0xBF81_0000])];
+                assert_eq!(classify_stores(&p), legacy(&p), "{word:08x}");
+                count += 1;
+            }
+        }
+        assert_eq!(count, 1027);
+        println!("STORE_DIFFERENTIAL_COMPLETE cases={count}");
+    }
+
     fn shaders(p: This) -> Vec<(&'static str, Vec<u8>)> {
         pipeline(p)
             .shaders
@@ -1283,4 +1524,45 @@ mod tests {
             );
         }
     }
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn b9_with_sample_pipeline(
+    shaders: Vec<Arc<Shader>>,
+    graphics: &host::GraphicsState,
+    f: impl FnOnce(This, &host::HostPipeline),
+) {
+    // Fixture owns no vertex input semantics; retain all ordinary raster state.
+    assert!(graphics.inputs.is_empty() && graphics.names.is_empty());
+    let g = host::GraphicsState {
+        blend: graphics.blend, sample_mask: graphics.sample_mask,
+        rasterizer: graphics.rasterizer, depth: graphics.depth,
+        depth_bounds: graphics.depth_bounds, inputs: Vec::new(), names: Vec::new(),
+        strip_cut: graphics.strip_cut, topology: graphics.topology,
+        targets: graphics.targets, depth_format: graphics.depth_format, samples: graphics.samples,
+    };
+    let p = Box::new(Pipeline {
+        object: Object::new(&FUNCTIONS), packet: [0; 8],
+        host: Arc::new(make::Pending::new(shaders.clone(), Some(Box::new(g)))),
+        quad: OnceLock::new(), sample_masks: OnceLock::new(), coverage_pipeline: OnceLock::new(), builder: false,
+        native: None, shaders, bound: std::sync::atomic::AtomicBool::new(false),
+    });
+    let this = std::ptr::from_ref(p.as_ref()).cast_mut().cast();
+    assert!(make::now(&p.host));
+    let ordinary = host_pipeline(this).expect("base pipeline");
+    f(this, ordinary);
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn b9_prewarm_static_sample(this: This, mask: u32) {
+    let _ = static_sample_pipeline(this, mask);
+    let p = pipeline(this);
+    assert!(make::now(p.sample_masks.get().unwrap()[mask as usize].get().unwrap()));
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn b9_prewarm_sample_coverage(this: This) {
+    let _ = sample_coverage_pipeline(this);
+    let p = pipeline(this);
+    assert!(make::now(p.coverage_pipeline.get().unwrap().as_ref().unwrap()));
 }

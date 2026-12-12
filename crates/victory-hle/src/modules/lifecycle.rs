@@ -291,6 +291,7 @@ fn hook(hwnd: HWND) {
             fullscreen(hwnd);
         }
     }
+    victory_gpu::on_presenter_message(Some(super::gameinput::mouse::presenter_window_message));
     super::gameinput::mouse::install(hwnd);
 }
 

@@ -47,6 +47,8 @@ pub(crate) struct Pending {
     /// When `Some`, this is the quad sample mask variant of `base` and reuses
     /// its graphics state.
     base: Option<Arc<Pending>>,
+    static_mask: Option<u32>,
+    coverage: bool,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -79,15 +81,14 @@ impl Pending {
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
             base: None,
+            static_mask: None,
+            coverage: false,
         }
     }
 
     /// Quad sample mask variant of `base` (`super::quad_pipeline`): reuses
     /// `base`'s shaders and graphics state under its own 32-hex key.
     pub(crate) fn quad_of(base: &Arc<Pending>) -> Pending {
-        let mut h = blake3::Hasher::new();
-        h.update(b"victory quad mask ");
-        h.update(base.key.as_bytes());
         Pending {
             screen: base.screen,
             shaders: base.shaders.clone(),
@@ -95,10 +96,58 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
             made: OnceLock::new(),
-            key: h.finalize().to_hex()[..32].to_owned(),
+            key: quad_key(&base.key),
             used: AtomicBool::new(false),
             base: Some(base.clone()),
+            static_mask: None,
+            coverage: false,
         }
+    }
+
+    pub(super) fn static_mask_of(base: &Arc<Pending>, mask: u32) -> Option<Pending> {
+        let g = base.graphics.as_ref()?;
+        if !matches!(g.samples.Count, 2 | 4 | 8)
+            || g.topology != windows::Win32::Graphics::Direct3D12::D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
+            || base.shaders.iter().any(|s| s.stage == "mesh")
+            || mask & !g.sample_mask != 0
+            || mask >= (1 << g.samples.Count)
+        {
+            return None;
+        }
+        let mut p = Self::quad_of(base);
+        let mut key = blake3::Hasher::new();
+        key.update(b"victory static sample mask ");
+        key.update(base.key.as_bytes());
+        key.update(&mask.to_le_bytes());
+        p.key = key.finalize().to_hex()[..32].to_owned();
+        p.static_mask = Some(mask);
+        Some(p)
+    }
+
+    pub(super) fn coverage_of(base: &Arc<Pending>) -> Option<Pending> {
+        let g = base.graphics.as_ref()?;
+        if !matches!(g.samples.Count, 1 | 2 | 4 | 8)
+            || g.topology != windows::Win32::Graphics::Direct3D12::D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
+            || g.depth.DepthEnable.as_bool() || g.depth.StencilEnable.as_bool() || g.depth_bounds
+            || g.blend.AlphaToCoverageEnable.as_bool()
+            || !base.shaders.iter().any(|s| s.stage == "pixel")
+            || base.shaders.iter().any(|s| s.stage == "mesh")
+        { return None; }
+        let mut p = Self::quad_of(base);
+        let mut key = blake3::Hasher::new();
+        key.update(b"victory nonuniform sample coverage v1 ");
+        key.update(base.key.as_bytes());
+        p.key = key.finalize().to_hex()[..32].to_owned();
+        p.coverage = true;
+        Some(p)
+    }
+
+    fn make_coverage(&self, base: &Pending) -> Option<HostPipeline> {
+        let mut shaders = self.shaders.clone();
+        let ps = shaders.iter().position(|s| s.stage == "pixel")?;
+        shaders[ps] = super::coverage_shader(&shaders[ps])?;
+        // Keep the original PSO sample mask: hardware intersects it with SV_Coverage.
+        HostPipeline::new(&shaders, base.graphics.as_deref(), false)
     }
 
     pub(crate) fn without_host() -> Pending {
@@ -110,6 +159,10 @@ impl Pending {
 
     pub(super) fn key(&self) -> &str {
         &self.key
+    }
+
+    fn container_bytes(&self) -> usize {
+        self.shaders.iter().map(|s| s.container.len()).sum()
     }
 
     fn make(&self) {
@@ -124,9 +177,14 @@ impl Pending {
             } else {
                 let _building = crate::timeline::span("pipeline: build a host pipeline");
                 let began = Instant::now();
+                let is_slow = super::library::slow(&self.key);
+                let _weight = CurrentWeight::enter(is_slow, self.container_bytes());
                 let made = super::prepared::restoring(&self.key, || match &self.base {
                     None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
-                    Some(base) => HostPipeline::new(&self.shaders, base.graphics.as_deref(), true),
+                    Some(base) if self.coverage => self.make_coverage(base),
+                    Some(base) => HostPipeline::new_with_sample_mask(
+                        &self.shaders, base.graphics.as_deref(), self.static_mask.is_none(), self.static_mask,
+                    ),
                 });
                 super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
                 made
@@ -476,15 +534,34 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     p.made.get()?.as_ref()
 }
 
-/// Deduplicates quad-mask variants across title pipelines with the same key.
+/// Deterministic 32-hex key of the quad sample mask variant of `base_key`.
+pub(super) fn quad_key(base_key: &str) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(b"victory quad mask ");
+    h.update(base_key.as_bytes());
+    h.finalize().to_hex()[..32].to_owned()
+}
+
+/// Deduplicates quad-mask variants across title pipelines with the same key,
+/// and notes each newly seen variant in `known-pipelines.bin` so `victory warm`
+/// precompiles it ahead of future runs.
 pub(crate) fn shared_quad(base: &Arc<Pending>) -> Arc<Pending> {
     static VARIANTS: Mutex<Option<BTreeMap<String, Arc<Pending>>>> = Mutex::new(None);
     let candidate = Pending::quad_of(base);
     let mut map = VARIANTS.lock().unwrap_or_else(|e| e.into_inner());
-    map.get_or_insert_with(BTreeMap::new)
+    let inserted = !map
+        .get_or_insert_with(BTreeMap::new)
+        .contains_key(&candidate.key);
+    let entry = map
+        .get_or_insert_with(BTreeMap::new)
         .entry(candidate.key.clone())
         .or_insert_with(|| Arc::new(candidate))
-        .clone()
+        .clone();
+    drop(map);
+    if inserted && let Some(g) = base.graphics.as_deref() {
+        super::known::note_quad(&entry.key, &base.shaders, g);
+    }
+    entry
 }
 
 /// Like [`ready`], without blocking the calling thread: queues `p` on a worker
@@ -679,6 +756,198 @@ const MAKING: u8 = 3;
 /// dropping up to 2,900 draws a frame (run shaders-1).
 const SLOW_LIMIT: usize = 4;
 
+/// Total shader container size above which a cold compile is gated by RSS
+/// headroom even before `slow-pipelines.txt` has seen it (~top 2.5% of title
+/// shaders; adapted from PengVIn #1562 / #2005 / #2012).
+const HEAVY_CONTAINER_BYTES: usize = 48 << 10;
+const HEAVY_CHARGE_MIN: u64 = 64 << 20;
+const HEAVY_CHARGE_MAX: u64 = 512 << 20;
+const HEAVY_RAM_RESERVE: u64 = 2 << 30;
+const HEAVY_RSS_RECHECK: Duration = Duration::from_millis(100);
+const HEAVY_STARVATION_GUARD: Duration = Duration::from_secs(30);
+
+thread_local! {
+    static CURRENT_WEIGHT: std::cell::Cell<(bool, usize)> = const { std::cell::Cell::new((false, 0)) };
+    static HEAVY_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct CurrentWeight((bool, usize));
+
+impl CurrentWeight {
+    fn enter(is_slow: bool, container_bytes: usize) -> Self {
+        let prev = CURRENT_WEIGHT.replace((is_slow, container_bytes));
+        Self(prev)
+    }
+}
+
+impl Drop for CurrentWeight {
+    fn drop(&mut self) {
+        CURRENT_WEIGHT.set(self.0);
+    }
+}
+
+fn heavy_charge(container_bytes: usize) -> u64 {
+    (container_bytes as u64)
+        .saturating_mul(4096)
+        .clamp(HEAVY_CHARGE_MIN, HEAVY_CHARGE_MAX)
+}
+
+fn heavy_max_permits(total_ram: Option<u64>, workers: usize) -> usize {
+    const GIB: u64 = 1 << 30;
+    let tier = match total_ram {
+        None => 2,
+        Some(b) if b <= 24 * GIB => 2,
+        Some(b) if b <= 40 * GIB => 4,
+        Some(_) => 8,
+    };
+    tier.min((workers / 2).max(1)).max(1)
+}
+
+fn heavy_can_admit(
+    held_count: usize,
+    held_bytes: u64,
+    charge: u64,
+    avail_ram: Option<u64>,
+    working_set: Option<u64>,
+    total_ram: Option<u64>,
+    max_permits: usize,
+    waited: Duration,
+) -> bool {
+    if held_count == 0 {
+        return true;
+    }
+    if held_count >= max_permits.max(1) {
+        return false;
+    }
+    if waited >= HEAVY_STARVATION_GUARD {
+        return true;
+    }
+    // Check working-set ceiling (75% of total RAM) if both are readable.
+    if let (Some(ws), Some(total)) = (working_set, total_ram) {
+        let ceiling = total.saturating_mul(3) / 4;
+        if ws.saturating_add(held_bytes).saturating_add(charge) > ceiling {
+            return false;
+        }
+    }
+    match avail_ram {
+        Some(avail) => avail >= HEAVY_RAM_RESERVE.saturating_add(held_bytes).saturating_add(charge),
+        None => held_count < max_permits.min(2),
+    }
+}
+
+#[derive(Default)]
+struct HeavyState {
+    count: usize,
+    bytes: u64,
+    next_ticket: u64,
+    line: VecDeque<u64>,
+}
+
+struct HeavyGate {
+    state: Mutex<HeavyState>,
+    changed: Condvar,
+    max_permits: usize,
+}
+
+impl HeavyGate {
+    fn new(max_permits: usize) -> Self {
+        Self {
+            state: Mutex::new(HeavyState::default()),
+            changed: Condvar::new(),
+            max_permits: max_permits.max(1),
+        }
+    }
+
+    fn acquire_with(
+        &self,
+        charge: u64,
+        avail: impl Fn() -> Option<u64>,
+        working_set: impl Fn() -> Option<u64>,
+        total: impl Fn() -> Option<u64>,
+    ) -> HeavyGuard<'_> {
+        let started = Instant::now();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ticket: Option<u64> = None;
+        loop {
+            let is_front = ticket.map_or(st.line.is_empty(), |t| st.line.front() == Some(&t));
+            if is_front
+                && heavy_can_admit(
+                    st.count,
+                    st.bytes,
+                    charge,
+                    avail(),
+                    working_set(),
+                    total(),
+                    self.max_permits,
+                    started.elapsed(),
+                )
+            {
+                if let Some(t) = ticket {
+                    st.line.retain(|&w| w != t);
+                    self.changed.notify_all();
+                }
+                st.count += 1;
+                st.bytes = st.bytes.saturating_add(charge);
+                return HeavyGuard { gate: self, charge };
+            }
+            if ticket.is_none() {
+                let t = st.next_ticket;
+                st.next_ticket += 1;
+                st.line.push_back(t);
+                ticket = Some(t);
+            }
+            st = self
+                .changed
+                .wait_timeout(st, HEAVY_RSS_RECHECK)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+}
+
+pub(super) struct HeavyGuard<'a> {
+    gate: &'a HeavyGate,
+    charge: u64,
+}
+
+impl Drop for HeavyGuard<'_> {
+    fn drop(&mut self) {
+        HEAVY_HELD.set(false);
+        let mut st = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.count = st.count.saturating_sub(1);
+        st.bytes = st.bytes.saturating_sub(self.charge);
+        self.gate.changed.notify_all();
+    }
+}
+
+fn heavy_gate() -> &'static HeavyGate {
+    static GATE: OnceLock<HeavyGate> = OnceLock::new();
+    GATE.get_or_init(|| {
+        let workers = worker_count(std::thread::available_parallelism().map_or(2, |n| n.get()));
+        let permits = heavy_max_permits(crate::host::total_physical_ram(), workers);
+        HeavyGate::new(permits)
+    })
+}
+
+/// Acquires an RSS-gated heavy compile permit when the pipeline currently
+/// compiling on this worker is marked slow or has large shader containers.
+/// Cache hits (`.pso` / pipeline library restores) never call this.
+pub(super) fn acquire_heavy_compile() -> Option<HeavyGuard<'static>> {
+    let (is_slow, container_bytes) = CURRENT_WEIGHT.get();
+    if (!is_slow && container_bytes < HEAVY_CONTAINER_BYTES) || HEAVY_HELD.get() {
+        return None;
+    }
+    let charge = heavy_charge(container_bytes.max(HEAVY_CONTAINER_BYTES));
+    let guard = heavy_gate().acquire_with(
+        charge,
+        crate::host::available_physical_ram,
+        crate::host::process_working_set_bytes,
+        crate::host::total_physical_ram,
+    );
+    HEAVY_HELD.set(true);
+    Some(guard)
+}
+
 struct Ahead {
     entries: BTreeMap<(u32, u64), Arc<Pending>>,
     seq: u64,
@@ -740,7 +1009,8 @@ impl Queue {
     /// Queues an unrequested pipeline or promotes one queued at creation.
     /// Returns whether it is new to the queue, or `None` if nothing changed.
     fn push(&mut self, p: &Arc<Pending>, priority: u8) -> Option<bool> {
-        self.push_as(p, priority, super::library::slow(&p.key))
+        let heavy = super::library::slow(&p.key) || p.container_bytes() >= HEAVY_CONTAINER_BYTES;
+        self.push_as(p, priority, heavy)
     }
 
     fn push_as(&mut self, p: &Arc<Pending>, priority: u8, slow: bool) -> Option<bool> {
@@ -761,31 +1031,36 @@ impl Queue {
         Some(prev == NOT_QUEUED)
     }
 
-    fn pop(&mut self, screens_only: bool, slow_limit: usize) -> Option<Arc<Pending>> {
-        let mut p = self.screen.pop_front();
+    fn pop(&mut self, screens_only: bool, slow_limit: usize) -> Option<(Arc<Pending>, bool)> {
+        let mut urgent = false;
+        let mut p = self.screen.pop_front().inspect(|_| urgent = true);
         if p.is_none() && !screens_only {
-            p = self.requested.pop_front().or_else(|| {
-                let pos = super::library::position();
-                let quick = self.early.next_key(pos);
-                let slow = (self.slow_now < slow_limit)
-                    .then(|| self.slow.next_key(pos))
-                    .flatten();
-                let priority = |k: (u32, u64)| (k.0 == u32::MAX, k.0 < pos, k.0);
-                if let Some(k) = slow
-                    && quick.is_none_or(|q| priority(k) < priority(q))
-                {
-                    let p = self.slow.entries.remove(&k)?;
-                    p.was_slow.store(true, Ordering::Relaxed);
-                    self.slow_now += 1;
-                    Some(p)
-                } else {
-                    self.early.entries.remove(&quick?)
-                }
-            });
+            p = self
+                .requested
+                .pop_front()
+                .inspect(|_| urgent = true)
+                .or_else(|| {
+                    let pos = super::library::position();
+                    let quick = self.early.next_key(pos);
+                    let slow = (self.slow_now < slow_limit)
+                        .then(|| self.slow.next_key(pos))
+                        .flatten();
+                    let priority = |k: (u32, u64)| (k.0 == u32::MAX, k.0 < pos, k.0);
+                    if let Some(k) = slow
+                        && quick.is_none_or(|q| priority(k) < priority(q))
+                    {
+                        let p = self.slow.entries.remove(&k)?;
+                        p.was_slow.store(true, Ordering::Relaxed);
+                        self.slow_now += 1;
+                        Some(p)
+                    } else {
+                        self.early.entries.remove(&quick?)
+                    }
+                });
         }
         let p = p?;
         p.queue_state.store(MAKING, Ordering::Relaxed);
-        Some(p)
+        Some((p, urgent))
     }
 }
 
@@ -821,11 +1096,12 @@ fn start(p: &Arc<Pending>, priority: u8) {
 /// Workers that make passes over the screen alone, besides the others.
 const SCREEN_WORKERS: usize = 2;
 
-fn next(screens_only: bool) -> Arc<Pending> {
+fn next(screens_only: bool) -> (Arc<Pending>, bool) {
+    let slow_limit = heavy_gate().max_permits.min(SLOW_LIMIT);
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop(screens_only, SLOW_LIMIT) {
-            return p;
+        if let Some(item) = queue.pop(screens_only, slow_limit) {
+            return item;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
@@ -868,18 +1144,34 @@ fn spawn_worker(screens_only: bool) -> bool {
             // Below the title's own threads (loading, recording),
             // and the streaming one, which is below normal itself.
             let lowest = !screens_only;
+            let base_priority = if lowest {
+                windows::Win32::System::Threading::THREAD_PRIORITY_LOWEST
+            } else {
+                windows::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL
+            };
+            let mut boosted = false;
             // SAFETY: a plain call on our own thread.
             unsafe {
                 use windows::Win32::System::Threading::*;
-                let priority = if lowest {
-                    THREAD_PRIORITY_LOWEST
-                } else {
-                    THREAD_PRIORITY_BELOW_NORMAL
-                };
-                let _ = SetThreadPriority(GetCurrentThread(), priority);
+                let _ = SetThreadPriority(GetCurrentThread(), base_priority);
             }
             loop {
-                let p = next(screens_only);
+                let (p, urgent) = next(screens_only);
+                if urgent != boosted {
+                    boosted = urgent;
+                    // SAFETY: plain priority update on our own thread so a
+                    // draw-blocking `REQUESTED` restore/compile is not starved
+                    // at `LOWEST` behind recording threads.
+                    unsafe {
+                        use windows::Win32::System::Threading::*;
+                        let prio = if boosted {
+                            THREAD_PRIORITY_NORMAL
+                        } else {
+                            base_priority
+                        };
+                        let _ = SetThreadPriority(GetCurrentThread(), prio);
+                    }
+                }
                 {
                     // (If the compiler crashes in here this thread never
                     // returns: `lost` does what follows for it.)
@@ -988,10 +1280,13 @@ mod tests {
         assert_eq!(queue.push(&promoted, REQUESTED), Some(false));
         assert_eq!(queue.push(&promoted, REQUESTED), None);
 
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &requested));
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &promoted));
+        let (p, urgent) = queue.pop(false, 1).unwrap();
+        assert!(Arc::ptr_eq(&p, &requested) && urgent);
+        let (p, urgent) = queue.pop(false, 1).unwrap();
+        assert!(Arc::ptr_eq(&p, &promoted) && urgent);
         assert_eq!(queue.push(&promoted, REQUESTED), None);
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &earlier));
+        let (p, urgent) = queue.pop(false, 1).unwrap();
+        assert!(Arc::ptr_eq(&p, &earlier) && !urgent);
         assert!(queue.pop(false, 1).is_none());
     }
 
@@ -1006,15 +1301,19 @@ mod tests {
         assert_eq!(queue.push_as(&quick, EARLY, false), Some(true));
         // The quick one first, then one long one at a time; one a draw asks
         // for waits for nobody.
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &quick));
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &long));
+        let (p, urgent) = queue.pop(false, 1).unwrap();
+        assert!(Arc::ptr_eq(&p, &quick) && !urgent);
+        let (p, urgent) = queue.pop(false, 1).unwrap();
+        assert!(Arc::ptr_eq(&p, &long) && !urgent);
         assert!(queue.pop(false, 1).is_none());
         assert_eq!(queue.push_as(&asked, REQUESTED, true), Some(false));
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &asked));
+        let (p, urgent) = queue.pop(false, 1).unwrap();
+        assert!(Arc::ptr_eq(&p, &asked) && urgent);
         assert!(!asked.was_slow.load(Ordering::Relaxed));
         assert!(queue.pop(false, 1).is_none());
         queue.slow_now -= 1;
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &longer));
+        let (p, urgent) = queue.pop(false, 1).unwrap();
+        assert!(Arc::ptr_eq(&p, &longer) && !urgent);
         assert!(queue.pop(false, 1).is_none());
     }
 
@@ -1031,8 +1330,82 @@ mod tests {
         let mut queue = Queue::new();
         assert_eq!(queue.push(&world, REQUESTED), Some(true));
         assert_eq!(queue.push(&screen, REQUESTED), Some(true));
-        assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &screen));
+        let (p, urgent) = queue.pop(true, 1).unwrap();
+        assert!(Arc::ptr_eq(&p, &screen) && urgent);
         assert!(queue.pop(true, 1).is_none());
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &world));
+        let (p, urgent) = queue.pop(false, 1).unwrap();
+        assert!(Arc::ptr_eq(&p, &world) && urgent);
+    }
+
+    #[test]
+    fn heavy_compile_admission_respects_ram_and_starvation_guard() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        // Tiering by total host RAM.
+        assert_eq!(heavy_max_permits(Some(16 * GIB), 16), 2);
+        assert_eq!(heavy_max_permits(Some(32 * GIB), 16), 4);
+        assert_eq!(heavy_max_permits(Some(64 * GIB), 16), 8);
+        assert_eq!(heavy_max_permits(Some(64 * GIB), 6), 3);
+
+        // Charge scales with container size and clamps cleanly.
+        assert_eq!(heavy_charge(0), 64 * MIB);
+        assert_eq!(heavy_charge(64 << 10), 256 * MIB);
+        assert_eq!(heavy_charge(1 << 20), 512 * MIB);
+
+        // First compile is always admitted even with tight RAM.
+        assert!(heavy_can_admit(
+            0,
+            0,
+            512 * MIB,
+            Some(512 * MIB),
+            Some(30 * GIB),
+            Some(32 * GIB),
+            4,
+            Duration::ZERO
+        ));
+        // Second compile blocked when available RAM is below reserve + held + charge.
+        assert!(!heavy_can_admit(
+            1,
+            256 * MIB,
+            256 * MIB,
+            Some(2 * GIB),
+            Some(4 * GIB),
+            Some(32 * GIB),
+            4,
+            Duration::ZERO
+        ));
+        // Admitted when headroom is sufficient.
+        assert!(heavy_can_admit(
+            1,
+            256 * MIB,
+            256 * MIB,
+            Some(4 * GIB),
+            Some(4 * GIB),
+            Some(32 * GIB),
+            4,
+            Duration::ZERO
+        ));
+        // Starvation guard admits after 30 s while under max_permits.
+        assert!(heavy_can_admit(
+            1,
+            256 * MIB,
+            256 * MIB,
+            Some(512 * MIB),
+            Some(30 * GIB),
+            Some(32 * GIB),
+            4,
+            Duration::from_secs(30)
+        ));
+        // Hard cap never exceeded even past starvation guard.
+        assert!(!heavy_can_admit(
+            4,
+            1024 * MIB,
+            256 * MIB,
+            Some(32 * GIB),
+            Some(2 * GIB),
+            Some(64 * GIB),
+            4,
+            Duration::from_secs(60)
+        ));
     }
 }

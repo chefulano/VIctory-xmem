@@ -2,9 +2,9 @@
 //! Bink DLL stays loaded and opens every movie as before, but a movie that is
 //! skipped is put on its last frame before its first one is shown and no
 //! frame of it is decoded, so the title's own end-of-movie check ends it at
-//! once. Off unless asked for: `1` skips the movies that do not loop (logos,
-//! intros), `all` those that loop too (menu backgrounds, which then stay
-//! dark). `VICTORY_SKIP_INTRO=1` skips only the intro, straight to the menu:
+//! once. Off unless asked for. Legacy `1` and `all` now select the safe
+//! intro-only mode: broad skipping can crash in-game video playback (#358).
+//! `VICTORY_SKIP_INTRO=1` also skips only the intro, straight to the menu:
 //! the title opens its movies from memory, so no name reaches the DLL, and
 //! the intro is the first movie, skipped only when its size and length are
 //! the intro's ([`INTRO`]); no later movie is skipped.
@@ -57,12 +57,16 @@ fn parse_mode(value: Option<&OsStr>) -> Mode {
     };
     match value.trim() {
         "" | "0" => Mode::Off,
-        "1" => Mode::NotLooping,
-        v if v.eq_ignore_ascii_case("all") => Mode::All,
+        v if v == "1" || v.eq_ignore_ascii_case("all") => {
+            tracing::warn!("VICTORY_SKIP_BINK: broad skipping can crash in-game videos; skipping only the intro");
+            Mode::Intro
+        }
+        "unsafe-nonlooping" => Mode::NotLooping,
+        "unsafe-all" => Mode::All,
         v => {
             tracing::warn!(
                 value = v,
-                "VICTORY_SKIP_BINK: expected 1 or all; not skipping"
+                "VICTORY_SKIP_BINK: expected 0 or 1; not skipping"
             );
             Mode::Off
         }
@@ -284,9 +288,11 @@ mod tests {
         assert_eq!(parse_mode(None), Mode::Off);
         assert_eq!(mode(""), Mode::Off);
         assert_eq!(mode("0"), Mode::Off);
-        assert_eq!(mode("1"), Mode::NotLooping);
-        assert_eq!(mode("all"), Mode::All);
-        assert_eq!(mode(" ALL "), Mode::All);
+        assert_eq!(mode("1"), Mode::Intro);
+        assert_eq!(mode("all"), Mode::Intro);
+        assert_eq!(mode(" ALL "), Mode::Intro);
+        assert_eq!(mode("unsafe-nonlooping"), Mode::NotLooping);
+        assert_eq!(mode("unsafe-all"), Mode::All);
         assert_eq!(mode("yes"), Mode::Off);
     }
 
@@ -384,7 +390,7 @@ mod tests {
 
         // The intro only: the first movie, when it is the 4K one of 450
         // frames; not another movie, nor a later one like the intro.
-        bind(Mode::Intro, dll, "BinkWait", dll_wait);
+        bind(parse_mode(Some(OsStr::new("1"))), dll, "BinkWait", dll_wait);
         let intro = || {
             let mut m = movie(450, 0);
             (m.width, m.height) = (3840, 2160);

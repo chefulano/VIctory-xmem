@@ -108,6 +108,10 @@ struct Last {
     asked: u64,
     /// The frame a partly mapped texture was last read in.
     partial: Option<u64>,
+    /// Last `valid_first` computed by `refresh_levels`, so repeated no-op polls
+    /// after `upload()` resets `Staging::valid_first` do not double-count
+    /// `SHARP_MIP_ZERO_CLAMPED`.
+    valid_first: u32,
     levels: Vec<Level>,
 }
 
@@ -122,6 +126,10 @@ struct Level {
     hash: Option<Digest>,
     checked: u64,
     blind: bool,
+    /// Whether this level's bytes in title memory were all zeros when last
+    /// inspected; lets `refresh_levels` know whether cached clean coarser
+    /// levels hold non-zero data without re-copying them from title memory.
+    blank: bool,
 }
 
 pub(crate) fn version_counts() -> [u64; 4] {
@@ -144,7 +152,21 @@ unsafe impl Send for Staging {}
 // SAFETY: as above.
 unsafe impl Sync for Staging {}
 
-static STAGING: Mutex<Option<HashMap<usize, Arc<Staging>>>> = Mutex::new(None);
+const STAGING_SHARDS: usize = 16;
+
+type StagingMap = HashMap<usize, Arc<Staging>>;
+
+/// Sharded by resource pointer so concurrent `staging()` readers never
+/// serialize against each other or unrelated `unstage`/`forget`/`let_go_idle`
+/// removals.
+static STAGING: [std::sync::RwLock<Option<StagingMap>>; STAGING_SHARDS] =
+    [const { std::sync::RwLock::new(None) }; STAGING_SHARDS];
+
+#[inline]
+fn staging_shard(resource: usize) -> &'static std::sync::RwLock<Option<StagingMap>> {
+    let idx = ((resource >> 4).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 60) as usize;
+    &STAGING[idx]
+}
 
 /// The buffer a texture the host writes is copied through into the texture
 /// of a view the title placed in its memory in another format
@@ -841,11 +863,16 @@ impl Drop for Staging {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 3] {
     use std::sync::atomic::Ordering::Relaxed;
-    let kept = STAGING
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .map_or(0, |map| map.len() as u64);
+    let kept: u64 = STAGING
+        .iter()
+        .map(|shard| {
+            shard
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map_or(0, |map| map.len() as u64)
+        })
+        .sum();
     [STAGED[0].load(Relaxed), STAGED[1].load(Relaxed), kept]
 }
 
@@ -870,28 +897,33 @@ pub(crate) fn let_go() -> [u64; 2] {
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
-    let mut guard = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(map) = guard.as_mut() else {
-        return;
-    };
-    if map.is_empty() {
-        return;
-    }
     let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
     // A list that recorded an upload or a check holds the staging until it
     // is reset: one only the table holds is named by no list, recorded or
-    // running. Retire each dropped staging buffer after releasing the lock
-    // so the sweep never needs a GPU settle.
+    // running. Sweep one shard at a time and retire dropped buffers after
+    // releasing each shard's lock so the sweep never needs a GPU settle or
+    // stalls unrelated staging lookups.
     let mut gone = Vec::new();
-    map.retain(|_, s| {
-        let keep = Arc::strong_count(s) > 1
-            || !crate::host::long_ago(s.used.load(Relaxed), idle_ms, IDLE_FRAMES);
-        if !keep {
-            gone.push(Arc::clone(s));
+    for shard in &STAGING {
+        let mut guard = shard.write().unwrap_or_else(|e| e.into_inner());
+        let Some(map) = guard.as_mut() else {
+            continue;
+        };
+        if map.is_empty() {
+            continue;
         }
-        keep
-    });
-    drop(guard);
+        map.retain(|_, s| {
+            let keep = Arc::strong_count(s) > 1
+                || !crate::host::long_ago(s.used.load(Relaxed), idle_ms, IDLE_FRAMES);
+            if !keep {
+                gone.push(Arc::clone(s));
+            }
+            keep
+        });
+    }
+    if gone.is_empty() {
+        return;
+    }
     let (mut went, mut bytes) = (0u64, 0u64);
     for s in gone {
         LET_GO[0].fetch_add(1, Relaxed);
@@ -1029,9 +1061,14 @@ pub(crate) fn host_written_snapshot() -> std::collections::HashSet<usize> {
 
 /// The title released a resource.
 pub(crate) fn forget(resource: usize) {
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(map) = map.as_mut() {
-        map.remove(&resource);
+    let removed = {
+        let mut map = staging_shard(resource)
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        map.as_mut().and_then(|m| m.remove(&resource))
+    };
+    if let Some(s) = removed {
+        crate::host::retire(s);
     }
     let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
     let written = set.as_mut().is_some_and(|set| set.remove(&resource));
@@ -1862,6 +1899,262 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
     list.ran(crate::waits::COPIES);
 }
 
+struct RefreshLevelsOutcome {
+    dirty: u32,
+    bytes: usize,
+    skipped_bytes: u64,
+    blind_misses: u64,
+    valid_first: u32,
+    clamped: bool,
+    raced: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn refresh_levels_into(
+    layout: &victory_formats::texture::Layout,
+    first: u32,
+    floor: u32,
+    parts: &[(usize, usize, u64, bool)],
+    levels: &mut [Level],
+    written: &[(usize, u64)],
+    start: usize,
+    previous: u64,
+    frame: u64,
+    tiled: &mut [u8],
+    mut copy_range: impl FnMut(usize, usize, &mut [u8]) -> bool,
+    mut detile: impl FnMut(&[u8], usize) -> bool,
+) -> RefreshLevelsOutcome {
+    let n = parts.len();
+    debug_assert_eq!(n, levels.len());
+    debug_assert!(n <= 32);
+    let floor = floor.max(first);
+    let can_clamp = layout.slices == 1
+        && !layout.thick
+        && layout.desc.dimension == victory_formats::texture::Dimension::Tex2d
+        && layout.desc.samples == 1
+        && layout.desc.mips > 1
+        && n > 1;
+    let clamp_limit = if can_clamp {
+        layout.first_tail_mip.min(layout.desc.mips - 1)
+    } else {
+        0
+    };
+    let mut dirty = 0u32;
+    let mut bytes = 0usize;
+    let mut skipped_bytes = 0u64;
+    let mut blind_misses = 0u64;
+    let mut cached: Option<(usize, usize)> = None;
+    let mut cached_digest: Option<(Digest, bool)> = None;
+    let mut coarser_nonzero = false;
+    let mut deferred_zero = 0u32;
+    let mut deferred_same = 0u32;
+    let mut deferred_hashes = [Digest(0); 32];
+
+    let flush_deferred = |deferred_zero: &mut u32,
+                          deferred_same: &mut u32,
+                          deferred_hashes: &[Digest; 32],
+                          parts: &[(usize, usize, u64, bool)],
+                          levels: &mut [Level],
+                          dirty: &mut u32,
+                          blind_misses: &mut u64,
+                          tiled: &[u8],
+                          detile: &mut dyn FnMut(&[u8], usize) -> bool| {
+        let mut mask = *deferred_zero;
+        while mask != 0 {
+            let j = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let (_, _, version, sealed) = parts[j];
+            let hash = deferred_hashes[j];
+            if levels[j].hash != Some(hash) {
+                if *deferred_same & (1 << j) != 0 {
+                    levels[j].blind = true;
+                    *blind_misses += 1;
+                }
+                if !detile(tiled, j) {
+                    levels[j].hash = None;
+                    levels[j].blank = true;
+                    continue;
+                }
+                levels[j].hash = Some(hash);
+                *dirty |= 1 << j;
+            }
+            levels[j].blank = true;
+            levels[j].version = if sealed { version } else { 0 };
+            levels[j].checked = frame;
+        }
+        *deferred_zero = 0;
+        *deferred_same = 0;
+    };
+
+    // Walk coarser-to-sharper so:
+    // 1. Consecutive mip-tail subresources still copy and digest the shared
+    //    tail block at most once via `cached`.
+    // 2. When evaluating a sharper non-tail mip, every coarser mip's blankness
+    //    is already known from real title memory (either read in this pass or
+    //    recorded in `Level::blank` on a cached clean level), never from stale
+    //    leftover bytes in the recycled `with_read` buffer.
+    for i in (0..n).rev() {
+        let (lo, hi, version, sealed) = parts[i];
+        let mip_idx = first + i as u32;
+        if mip_idx < floor {
+            // Below `partly_first` (unmapped sharper mip): leave hash unset so
+            // it is read and detiled as soon as `partly_first` lowers.
+            levels[i].hash = None;
+            levels[i].blank = true;
+            levels[i].version = 0;
+            continue;
+        }
+        let page_first = (start + lo) >> 16;
+        let page_end = (start + hi).div_ceil(1 << 16);
+        let w = written.partition_point(|&(page, _)| page < page_first);
+        let clean = previous != 0
+            && written[w..]
+                .iter()
+                .take_while(|&&(page, _)| page < page_end)
+                .all(|&(_, at)| at <= previous);
+        let same = sealed
+            && clean
+            && !levels[i].blind
+            && levels[i].version == version
+            && levels[i].hash.is_some();
+        if same && frame.saturating_sub(levels[i].checked) < AUDIT_FRAMES {
+            skipped_bytes += (hi - lo) as u64;
+            if !levels[i].blank {
+                coarser_nonzero = true;
+                if deferred_zero != 0 {
+                    flush_deferred(
+                        &mut deferred_zero,
+                        &mut deferred_same,
+                        &deferred_hashes,
+                        parts,
+                        levels,
+                        &mut dirty,
+                        &mut blind_misses,
+                        tiled,
+                        &mut detile,
+                    );
+                }
+            }
+            continue;
+        }
+        let (hash, blank) = if cached == Some((lo, hi))
+            && let Some(cd) = cached_digest
+        {
+            cd
+        } else {
+            if !copy_range(lo, hi, &mut tiled[lo..hi]) {
+                return RefreshLevelsOutcome {
+                    dirty: 0,
+                    bytes,
+                    skipped_bytes,
+                    blind_misses,
+                    valid_first: floor,
+                    clamped: false,
+                    raced: true,
+                };
+            }
+            bytes += hi - lo;
+            let cd = digest_and_zero(&tiled[lo..hi]);
+            cached = Some((lo, hi));
+            cached_digest = Some(cd);
+            cd
+        };
+        if !blank {
+            coarser_nonzero = true;
+            if deferred_zero != 0 {
+                flush_deferred(
+                    &mut deferred_zero,
+                    &mut deferred_same,
+                    &deferred_hashes,
+                    parts,
+                    levels,
+                    &mut dirty,
+                    &mut blind_misses,
+                    tiled,
+                    &mut detile,
+                );
+            }
+        } else if can_clamp
+            && mip_idx < clamp_limit
+            && layout.mips[mip_idx as usize].tail.is_none()
+            && coarser_nonzero
+        {
+            // Defer detiling this all-zero non-tail mip until sharper mips have
+            // been checked; if none are non-zero, it stays clamped instead of
+            // overwriting live coarser mips with zeros.
+            deferred_zero |= 1 << i;
+            if same {
+                deferred_same |= 1 << i;
+            }
+            deferred_hashes[i] = hash;
+            continue;
+        }
+        if levels[i].hash != Some(hash) {
+            if same {
+                levels[i].blind = true;
+                blind_misses += 1;
+            }
+            if !detile(tiled, i) {
+                levels[i].hash = None;
+                levels[i].blank = blank;
+                continue;
+            }
+            levels[i].hash = Some(hash);
+            dirty |= 1 << i;
+        }
+        levels[i].blank = blank;
+        levels[i].version = if sealed { version } else { 0 };
+        levels[i].checked = frame;
+    }
+
+    // Any levels still in `deferred_zero` have no non-zero sharper mip above
+    // them: keep them clamped and leave their hash unset so arriving pixels
+    // are picked up on the next refresh.
+    let mut clamped_mask = deferred_zero;
+    while clamped_mask != 0 {
+        let j = clamped_mask.trailing_zeros() as usize;
+        clamped_mask &= clamped_mask - 1;
+        levels[j].hash = None;
+        levels[j].blank = true;
+        levels[j].version = 0;
+        levels[j].checked = frame;
+    }
+
+    let any_nonzero = levels
+        .iter()
+        .enumerate()
+        .any(|(i, l)| first + i as u32 >= floor && !l.blank);
+    let nonzero = if can_clamp && any_nonzero {
+        let mut m = floor;
+        let start_i = (floor - first) as usize;
+        for (i, level) in levels.iter().enumerate().skip(start_i) {
+            let mip_idx = first + i as u32;
+            if mip_idx >= clamp_limit || layout.mips[mip_idx as usize].tail.is_some() {
+                break;
+            }
+            if !level.blank {
+                break;
+            }
+            m = mip_idx + 1;
+        }
+        m
+    } else {
+        floor
+    };
+    let valid_first = floor.max(nonzero);
+    let clamped = deferred_zero != 0 || valid_first > floor;
+
+    RefreshLevelsOutcome {
+        dirty,
+        bytes,
+        skipped_bytes,
+        blind_misses,
+        valid_first,
+        clamped,
+        raced: false,
+    }
+}
+
 impl Staging {
     fn refresh_levels(
         &self,
@@ -1870,7 +2163,7 @@ impl Staging {
         previous: u64,
         coming_before: u64,
     ) -> Levels {
-        use std::sync::atomic::Ordering::Relaxed;
+        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
         if self.layout.slices != 1
             || self.layout.desc.dimension != victory_formats::texture::Dimension::Tex2d
             || self.layout.desc.samples != 1
@@ -1881,8 +2174,9 @@ impl Staging {
         }
         let start = self.memory as usize;
         let frame = crate::frame::current();
+        let n = self.footprints.len();
         let mut parts = [(0, 0, 0, false); 32];
-        for (i, dst) in parts.iter_mut().enumerate().take(self.footprints.len()) {
+        for (i, dst) in parts.iter_mut().enumerate().take(n) {
             let mip = &self.layout.mips[self.first as usize + i];
             let lo = mip.offset as usize;
             let bytes = if mip.tail.is_some() {
@@ -1905,89 +2199,49 @@ impl Staging {
             };
             *dst = (lo, hi, version, sealed);
         }
-        last.levels.resize(self.footprints.len(), Level::default());
-        let mut dirty = 0u32;
-        let mut bytes = 0;
-        let mut cached = None;
-        let mut raced = false;
+        last.levels.resize(n, Level::default());
+        let floor = self.partly_first.load(Acquire).max(self.first);
         let end_addr = start.saturating_add(self.read);
-        with_read(self.read, |tiled| {
-            for (i, (&(lo, hi, version, sealed), level)) in
-                parts.iter().zip(&mut last.levels).enumerate()
-            {
-                let first = (start + lo) >> 16;
-                let end = (start + hi).div_ceil(1 << 16);
-                let w = written.partition_point(|&(page, _)| page < first);
-                let clean = previous != 0
-                    && written[w..]
-                        .iter()
-                        .take_while(|&&(page, _)| page < end)
-                        .all(|&(_, at)| at <= previous);
-                let same = sealed
-                    && clean
-                    && !level.blind
-                    && level.version == version
-                    && level.hash.is_some();
-                if same && frame.saturating_sub(level.checked) < AUDIT_FRAMES {
-                    VERSION_COUNTS[0].fetch_add((hi - lo) as u64, Relaxed);
-                    continue;
-                }
-                if cached != Some((lo, hi)) {
+        let outcome = with_read(self.read, |tiled| {
+            refresh_levels_into(
+                &self.layout,
+                self.first,
+                floor,
+                &parts[..n],
+                &mut last.levels,
+                written,
+                start,
+                previous,
+                frame,
+                tiled,
+                |lo, hi, dst| {
                     crate::host::copy_mapped(
-                        tiled[lo..hi].as_mut_ptr(),
+                        dst.as_mut_ptr(),
                         self.memory.wrapping_add(lo),
                         hi - lo,
                         false,
                     );
-                    if crate::watch::coming_waits()
-                        && crate::watch::coming_since(start, end_addr, coming_before)
-                    {
-                        raced = true;
-                        return;
-                    }
-                    bytes += hi - lo;
-                    cached = Some((lo, hi));
-                }
-                let hash = digest(&tiled[lo..hi]);
-                if level.hash != Some(hash) {
-                    // Skip uploading an all-zero sharpest non-tail mip when
-                    // coarser mips already hold data (newly committed zero pages
-                    // waiting for DirectStorage / CPU streaming).
-                    if i == 0
-                        && self.footprints.len() > 1
-                        && self.layout.mips[self.first as usize].tail.is_none()
-                        && all_zero(&tiled[lo..hi])
-                        && parts[1..self.footprints.len()]
-                            .iter()
-                            .any(|&(plo, phi, _, _)| phi > plo && !all_zero(&tiled[plo..phi]))
-                    {
-                        SHARP_MIP_ZERO_CLAMPED.fetch_add(1, Relaxed);
-                        level.hash = None;
-                        continue;
-                    }
-                    if same {
-                        level.blind = true;
-                        VERSION_COUNTS[2].fetch_add(1, Relaxed);
-                    }
-                    if !self.detile_part(tiled, i, &self.footprints[i], self.rows[i]) {
-                        level.hash = None;
-                        continue;
-                    }
-                    level.hash = Some(hash);
-                    dirty |= 1 << i;
-                }
-                level.version = if sealed { version } else { 0 };
-                level.checked = frame;
-            }
+                    !(crate::watch::coming_waits()
+                        && crate::watch::coming_since(start, end_addr, coming_before))
+                },
+                |tiled, i| self.detile_part(tiled, i, &self.footprints[i], self.rows[i]),
+            )
         });
-        if raced {
+        if outcome.skipped_bytes != 0 {
+            VERSION_COUNTS[0].fetch_add(outcome.skipped_bytes, Relaxed);
+        }
+        if outcome.blind_misses != 0 {
+            VERSION_COUNTS[2].fetch_add(outcome.blind_misses, Relaxed);
+        }
+        if outcome.raced {
             crate::watch::note_coming_deferred();
             last.asked = 0;
+            last.valid_first = 0;
             last.levels.clear();
             crate::descriptor::host::remapped(start, self.read);
             return Levels::Done(0);
         }
-        last.hash = if self.footprints.len() == 1 && parts[0].0 == 0 && parts[0].1 == self.read {
+        last.hash = if n == 1 && parts[0].0 == 0 && parts[0].1 == self.read {
             last.levels[0].hash
         } else {
             None
@@ -1995,18 +2249,22 @@ impl Staging {
         last.print = 0;
         last.tail = None;
         last.partial = None;
-        if dirty != 0 {
-            if dirty.count_ones() < self.footprints.len() as u32 {
+        let prev_valid = last.valid_first.max(self.first);
+        self.valid_first.store(outcome.valid_first, Release);
+        last.valid_first = outcome.valid_first;
+        if outcome.clamped && (outcome.dirty != 0 || outcome.valid_first != prev_valid) {
+            SHARP_MIP_ZERO_CLAMPED.fetch_add(1, Relaxed);
+        }
+        if outcome.dirty != 0 {
+            if outcome.dirty.count_ones() < n as u32 {
                 VERSION_COUNTS[1].fetch_add(1, Relaxed);
             }
-            self.dirty_levels
-                .fetch_or(dirty, std::sync::atomic::Ordering::Release);
-            self.staged
-                .store(true, std::sync::atomic::Ordering::Release);
-            self.dirty.store(true, std::sync::atomic::Ordering::Release);
+            self.dirty_levels.fetch_or(outcome.dirty, Release);
+            self.staged.store(true, Release);
+            self.dirty.store(true, Release);
         }
-        VERSION_COUNTS[3].fetch_add(bytes as u64, Relaxed);
-        Levels::Done(bytes)
+        VERSION_COUNTS[3].fetch_add(outcome.bytes as u64, Relaxed);
+        Levels::Done(outcome.bytes)
     }
 
     /// The title memory the texture is read from: address and bytes.
@@ -2650,24 +2908,36 @@ pub(crate) fn view_sharp_clamped(view: &crate::descriptor::View) -> bool {
 /// upload from it hold it until they have run); the next upload makes one
 /// anew.
 pub(crate) fn unstage(resource: This) {
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(map) = map.as_mut() {
-        map.remove(&(resource as usize));
+    let key = resource as usize;
+    let removed = {
+        let mut map = staging_shard(key)
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        map.as_mut().and_then(|m| m.remove(&key))
+    };
+    if let Some(s) = removed {
+        crate::host::retire(s);
     }
 }
 
 /// Where a staged title texture's memory is: address and bytes.
 pub(crate) fn track_resend(resource: This) {
-    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(s) = map.as_ref().and_then(|m| m.get(&(resource as usize))) {
+    let key = resource as usize;
+    let map = staging_shard(key)
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = map.as_ref().and_then(|m| m.get(&key)) {
         s.from_recheck
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
 pub(crate) fn staged_memory(resource: This) -> Option<(u64, u64)> {
-    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    let (at, len) = map.as_ref()?.get(&(resource as usize))?.memory();
+    let key = resource as usize;
+    let map = staging_shard(key)
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    let (at, len) = map.as_ref()?.get(&key)?.memory();
     Some((at as u64, len as u64))
 }
 
@@ -2779,17 +3049,23 @@ pub(crate) fn blank_print(len: u64) -> u64 {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn staged_state(resource: This) -> Option<(bool, bool)> {
     use std::sync::atomic::Ordering::Relaxed;
-    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    let staging = map.as_ref()?.get(&(resource as usize))?;
+    let key = resource as usize;
+    let map = staging_shard(key)
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    let staging = map.as_ref()?.get(&key)?;
     Some((staging.uploaded.load(Relaxed), staging.dirty.load(Relaxed)))
 }
 
 /// The first level a title texture's staging buffer holds; `u32::MAX`
 /// without one.
 fn staged_from(resource: This) -> u32 {
-    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    let key = resource as usize;
+    let map = staging_shard(key)
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
     map.as_ref()
-        .and_then(|map| map.get(&(resource as usize)))
+        .and_then(|map| map.get(&key))
         .map_or(u32::MAX, |s| s.first)
 }
 
@@ -2887,18 +3163,23 @@ pub(crate) fn title_span(resource: This, first: u32) -> Option<(u64, u64)> {
 }
 
 pub(crate) fn is_staged(resource: This) -> bool {
-    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    map.as_ref()
-        .is_some_and(|map| map.contains_key(&(resource as usize)))
+    let key = resource as usize;
+    let map = staging_shard(key)
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    map.as_ref().is_some_and(|map| map.contains_key(&key))
 }
 
 /// The bytes of a title texture's memory, and whether all of it is mapped,
 /// if the texture has been staged for upload.
 /// (Whether it is mapped is asked only if `ask`; else it counts as mapped.)
 pub(crate) fn staged(resource: This, ask: bool) -> Option<(u64, bool)> {
+    let key = resource as usize;
     let s = {
-        let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-        map.as_ref()?.get(&(resource as usize))?.clone()
+        let map = staging_shard(key)
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        map.as_ref()?.get(&key)?.clone()
     };
     Some((s.read as u64, !ask || gpu_mapped(s.memory, s.read)))
 }
@@ -3063,9 +3344,11 @@ fn staging(
     // footprints and allocating a host staging buffer / pool block (which can
     // take 15-27 ms in Wine/vkd3d/RADV and previously stalled `unstage` under
     // `TEXTURES.read()` in the sweep, cascading into `Drop for Resource`).
+    let key = resource as usize;
+    let shard = staging_shard(key);
     {
-        let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(s) = map.as_ref().and_then(|m| m.get(&(resource as usize)))
+        let map = shard.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = map.as_ref().and_then(|m| m.get(&key))
             && s.first <= first.max(copy.base)
             && s.serial == copy.serial
         {
@@ -3165,15 +3448,15 @@ fn staging(
         expected: std::sync::atomic::AtomicU64::new(0),
     });
     let (chosen, retired) = {
-        let mut guard = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = shard.write().unwrap_or_else(|e| e.into_inner());
         let map = guard.get_or_insert_with(HashMap::new);
-        if let Some(existing) = map.get(&(resource as usize))
+        if let Some(existing) = map.get(&key)
             && existing.first <= first
             && existing.serial == copy.serial
         {
             (existing.clone(), Some(s))
         } else {
-            let prev = map.insert(resource as usize, s.clone());
+            let prev = map.insert(key, s.clone());
             (s, prev)
         }
     };
@@ -4023,5 +4306,330 @@ mod allocation_costs {
         single_a[single_key.offset as usize] ^= 1;
         assert!(!super::matches_tail(single_a.as_ptr() as u64, single_key));
         let _ = &mut single_b;
+    }
+
+    #[test]
+    fn refresh_levels_ignores_recycled_read_buffer_and_tracks_valid_first() {
+        use victory_formats::texture::{Desc, Dimension, Layout, Swizzle};
+        let desc = Desc {
+            dimension: Dimension::Tex2d,
+            width: 512,
+            height: 512,
+            depth: 1,
+            mips: 9,
+            element_bytes: 8, // BC1
+            block: 4,
+            samples: 1,
+            swizzle: Swizzle(5),
+        };
+        let layout = Layout::new(&desc).expect("BC1 512x512 layout");
+        let n = desc.mips as usize;
+        assert!(layout.first_tail_mip >= 2);
+        let read_len = layout.size as usize;
+        let make_parts = |version: u64, sealed: bool| -> Vec<(usize, usize, u64, bool)> {
+            (0..n)
+                .map(|i| {
+                    let mip = &layout.mips[i];
+                    let lo = mip.offset as usize;
+                    let bytes = if mip.tail.is_some() {
+                        layout.alignment
+                    } else {
+                        u64::from(mip.pitch) * u64::from(mip.rows) * u64::from(desc.element_bytes)
+                    } as usize;
+                    let hi = (lo + bytes).min(read_len);
+                    (lo, hi, version, sealed)
+                })
+                .collect()
+        };
+        let parts = make_parts(1, true);
+        let all_mask = (1u32 << n) - 1;
+
+        // 1. Genuinely all-zero texture with a dirty/recycled `with_read` buffer:
+        //    must NOT falsely clamp mip 0 using leftover garbage in `tiled`.
+        let title_blank = vec![0u8; read_len];
+        let mut recycled = vec![0xDEu8; read_len];
+        let mut levels = vec![super::Level::default(); n];
+        let mut detiled = Vec::new();
+        let out = super::refresh_levels_into(
+            &layout,
+            0,
+            0,
+            &parts,
+            &mut levels,
+            &[],
+            0x1000_0000,
+            0,
+            10,
+            &mut recycled,
+            |lo, hi, dst| {
+                dst.copy_from_slice(&title_blank[lo..hi]);
+                true
+            },
+            |_, i| {
+                detiled.push(i);
+                true
+            },
+        );
+        assert!(!out.raced);
+        assert!(!out.clamped);
+        assert_eq!(out.valid_first, 0);
+        assert_eq!(out.dirty, all_mask);
+        assert_eq!(detiled.len(), n);
+
+        // 2. Zero sharper mips 0..first_tail_mip with non-zero tail, starting from
+        //    an all-zero recycled buffer: must clamp all leading zero non-tail mips,
+        //    skip detiling them, and report `valid_first == first_tail_mip`.
+        let mut title = vec![0u8; read_len];
+        title[16] = 0x5A; // tail block at offset 0
+        let mut recycled_zero = vec![0u8; read_len];
+        let mut levels = vec![super::Level::default(); n];
+        let mut detiled = Vec::new();
+        let out = super::refresh_levels_into(
+            &layout,
+            0,
+            0,
+            &parts,
+            &mut levels,
+            &[],
+            0x1000_0000,
+            0,
+            20,
+            &mut recycled_zero,
+            |lo, hi, dst| {
+                dst.copy_from_slice(&title[lo..hi]);
+                true
+            },
+            |_, i| {
+                detiled.push(i);
+                true
+            },
+        );
+        assert!(!out.raced);
+        assert!(out.clamped);
+        assert_eq!(out.valid_first, layout.first_tail_mip);
+        let expected_tail_mask = all_mask & !((1u32 << layout.first_tail_mip) - 1);
+        assert_eq!(out.dirty, expected_tail_mask);
+        assert!(detiled.iter().all(|&i| i >= layout.first_tail_mip as usize));
+        for i in 0..layout.first_tail_mip as usize {
+            assert!(levels[i].hash.is_none());
+            assert!(levels[i].blank);
+        }
+
+        // 3. Incremental refresh: coarser tail mips are cached clean (`same`),
+        //    mip 1 arrives non-zero while mip 0 is still zero (and any interior
+        //    non-tail mips `2..first_tail_mip` are still zero). Must NOT re-read
+        //    cached tail mips, must detile mip 1 plus flush interior zero mips
+        //    `2..first_tail_mip`, and must keep mip 0 clamped.
+        let mip1_off = layout.mips[1].offset as usize;
+        title[mip1_off + 8] = 0xAB;
+        let mut recycled_garbage = vec![0x77u8; read_len];
+        let mut copied_ranges = Vec::new();
+        let mut detiled = Vec::new();
+        let out = super::refresh_levels_into(
+            &layout,
+            0,
+            0,
+            &parts,
+            &mut levels,
+            &[],
+            0x1000_0000,
+            1,
+            21,
+            &mut recycled_garbage,
+            |lo, hi, dst| {
+                copied_ranges.push((lo, hi));
+                dst.copy_from_slice(&title[lo..hi]);
+                true
+            },
+            |_, i| {
+                detiled.push(i);
+                true
+            },
+        );
+        assert!(out.clamped);
+        assert_eq!(out.valid_first, 1);
+        let expected_step3_mask = ((1u32 << layout.first_tail_mip) - 1) & !1u32;
+        assert_eq!(out.dirty, expected_step3_mask);
+        detiled.sort_unstable();
+        assert_eq!(detiled, (1..layout.first_tail_mip as usize).collect::<Vec<_>>());
+        let tail_range = (
+            parts[layout.first_tail_mip as usize].0,
+            parts[layout.first_tail_mip as usize].1,
+        );
+        assert!(!copied_ranges.contains(&tail_range));
+        assert!(out.skipped_bytes > 0);
+        assert!(levels[0].hash.is_none());
+
+        // 4. Mip 0 arrives non-zero: clamp lifts cleanly to 0 and only mip 0 detiles.
+        let mip0_off = layout.mips[0].offset as usize;
+        title[mip0_off + 32] = 0xFF;
+        let mut detiled = Vec::new();
+        let out = super::refresh_levels_into(
+            &layout,
+            0,
+            0,
+            &parts,
+            &mut levels,
+            &[],
+            0x1000_0000,
+            1,
+            22,
+            &mut recycled_garbage,
+            |lo, hi, dst| {
+                dst.copy_from_slice(&title[lo..hi]);
+                true
+            },
+            |_, i| {
+                detiled.push(i);
+                true
+            },
+        );
+        assert!(!out.clamped);
+        assert_eq!(out.valid_first, 0);
+        assert_eq!(out.dirty, 1 << 0);
+        assert_eq!(detiled, vec![0]);
+
+        // 5. Interior zero mip (mip 0 non-zero, mip 1 all-zero, tail non-zero):
+        //    mip 1 is NOT a leading zero mip and must be flushed/detiled rather
+        //    than left uninitialized under `valid_first == 0`.
+        let mut interior = vec![0u8; read_len];
+        interior[16] = 0x5A;
+        interior[mip0_off + 32] = 0xEE;
+        let mut levels = vec![super::Level::default(); n];
+        let mut detiled = Vec::new();
+        let out = super::refresh_levels_into(
+            &layout,
+            0,
+            0,
+            &parts,
+            &mut levels,
+            &[],
+            0x1000_0000,
+            0,
+            30,
+            &mut recycled_garbage,
+            |lo, hi, dst| {
+                dst.copy_from_slice(&interior[lo..hi]);
+                true
+            },
+            |_, i| {
+                detiled.push(i);
+                true
+            },
+        );
+        assert!(!out.clamped);
+        assert_eq!(out.valid_first, 0);
+        assert_eq!(out.dirty, all_mask);
+        assert!(detiled.contains(&1));
+
+        // 5b. Cached-clean non-zero mip 0 while mip 1 zeroes out in an incremental
+        //     refresh: cached mip 0 must still flush deferred zero mip 1.
+        let mut full = title.clone();
+        let mut levels = vec![super::Level::default(); n];
+        let _ = super::refresh_levels_into(
+            &layout,
+            0,
+            0,
+            &parts,
+            &mut levels,
+            &[],
+            0x1000_0000,
+            0,
+            31,
+            &mut recycled_garbage,
+            |lo, hi, dst| {
+                dst.copy_from_slice(&full[lo..hi]);
+                true
+            },
+            |_, _| true,
+        );
+        let (mip1_lo, mip1_hi, _, _) = parts[1];
+        full[mip1_lo..mip1_hi].fill(0);
+        let mut parts_v2 = parts.clone();
+        parts_v2[1].2 = 2; // mip 1 version bumped; mip 0 stays version 1 (cached clean)
+        let mut detiled = Vec::new();
+        let out = super::refresh_levels_into(
+            &layout,
+            0,
+            0,
+            &parts_v2,
+            &mut levels,
+            &[],
+            0x1000_0000,
+            1,
+            32,
+            &mut recycled_garbage,
+            |lo, hi, dst| {
+                dst.copy_from_slice(&full[lo..hi]);
+                true
+            },
+            |_, i| {
+                detiled.push(i);
+                true
+            },
+        );
+        assert!(!out.clamped);
+        assert_eq!(out.valid_first, 0);
+        assert_eq!(out.dirty, 1 << 1);
+        assert_eq!(detiled, vec![1]);
+        assert!(levels[1].hash.is_some());
+        assert!(levels[1].blank);
+
+        // 6. `partly_first` floor > `first`: skips mips below floor, keeps
+        //    `valid_first >= floor`, and refreshes skipped mips once floor lowers.
+        let mut title_all = title.clone();
+        for mip_i in 0..layout.first_tail_mip as usize {
+            let off = layout.mips[mip_i].offset as usize;
+            title_all[off + 4] = 0x33;
+        }
+        let mut levels = vec![super::Level::default(); n];
+        let mut detiled = Vec::new();
+        let out = super::refresh_levels_into(
+            &layout,
+            0,
+            2,
+            &parts,
+            &mut levels,
+            &[],
+            0x1000_0000,
+            0,
+            40,
+            &mut recycled_garbage,
+            |lo, hi, dst| {
+                dst.copy_from_slice(&title_all[lo..hi]);
+                true
+            },
+            |_, i| {
+                detiled.push(i);
+                true
+            },
+        );
+        assert_eq!(out.valid_first, 2);
+        assert_eq!(out.dirty, all_mask & !0b11);
+        assert!(!detiled.contains(&0) && !detiled.contains(&1));
+        let mut detiled = Vec::new();
+        let out = super::refresh_levels_into(
+            &layout,
+            0,
+            0,
+            &parts,
+            &mut levels,
+            &[],
+            0x1000_0000,
+            1,
+            41,
+            &mut recycled_garbage,
+            |lo, hi, dst| {
+                dst.copy_from_slice(&title_all[lo..hi]);
+                true
+            },
+            |_, i| {
+                detiled.push(i);
+                true
+            },
+        );
+        assert_eq!(out.valid_first, 0);
+        assert_eq!(out.dirty, 0b11);
+        assert!(detiled.contains(&0) && detiled.contains(&1));
     }
 }

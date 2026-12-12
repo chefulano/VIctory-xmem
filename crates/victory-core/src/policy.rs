@@ -25,7 +25,8 @@ pub enum PolicyError {
     #[error(
         "refusing to use {path} for game-derived data: it is inside the VIctory source tree \
          ({root}). Keep game files, caches and outputs outside the repository or under \
-         its git-ignored local folder"
+         its git-ignored local folder. If VIctory is nested inside another checkout, move it \
+         beside that checkout instead"
     )]
     InsideRepo { path: PathBuf, root: PathBuf },
     #[error("cannot resolve {path}: {source}")]

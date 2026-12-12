@@ -186,8 +186,8 @@ PRESETS: tuple[Preset, ...] = (
     ),
     Preset(
         "hdr",
-        "HDR Fullscreen",
-        "Full screen with HDR output and variable refresh rate. Also turn on HDR in Game Settings.",
+        "HDR + VRR Fullscreen",
+        "Fullscreen with --hdr-enabled and --adaptive-sync (pair with VICTORY_HDR=1 in Game Settings).",
         {"window_mode": "fullscreen", "output_resolution": "auto", "game_resolution": "match",
          "refresh_rate": "auto", "hdr": True, "adaptive_sync": True},
     ),

@@ -21,15 +21,18 @@ mod ambient;
 mod bench;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
+#[cfg(windows)]
+pub mod builder_lean;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(windows)]
 mod compose;
 pub mod console;
+pub(crate) mod vrs;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 #[cfg(windows)]
-mod cores;
+pub mod cores;
 pub(crate) mod descriptor;
 pub mod device;
 #[cfg(windows)]
@@ -47,6 +50,10 @@ mod framegen;
 mod gpuvm;
 #[cfg(windows)]
 mod host;
+/// Hardware ray tracing (`VICTORY_HW_RT=1`): host DXR 1.1 structures for the
+/// title's, from its `XboxBvhBuilder` calls (`victory-hle`'s `xboxbvh` tap).
+#[cfg(windows)]
+pub mod hwrt;
 #[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
@@ -128,7 +135,7 @@ mod records;
 pub mod um;
 
 #[cfg(windows)]
-pub use host::on_failure;
+pub use host::{WindowMessageHandler, on_failure, on_presenter_message};
 /// `victory node-probe` (see `host::node_test`).
 #[cfg(windows)]
 pub use host::node_test::standalone as node_probe;

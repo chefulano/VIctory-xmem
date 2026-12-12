@@ -276,7 +276,7 @@ pub(crate) fn finish(shot: Option<ReadBack>) -> ! {
             if let Some(stopped) = r.route_stopped_at {
                 text.push_str(&format!("route_stopped_at={stopped:.1}\n"));
             }
-            text.push_str(&format!("route_skip={:.0}\n", accounting.skip));
+            text.push_str(&format!("route_skip={}\n", accounting.skip));
         } else if accounting.failed {
             text.push_str("route_failed=1\n");
             text.push_str(&format!("route_status={}\n", accounting.status));
@@ -412,7 +412,10 @@ mod tests {
             end: None,
         };
         let skip = bench::ROUTE_SKIPPED_SECONDS;
-        assert_eq!(route_accounting(None, RouteState::Pending, None, skip), none);
+        assert_eq!(
+            route_accounting(None, RouteState::Pending, None, skip),
+            none
+        );
         assert_eq!(
             route_accounting(Some(Route::Downtown), RouteState::Failed, None, skip),
             RouteAccounting {
@@ -425,7 +428,12 @@ mod tests {
             }
         );
         assert_eq!(
-            route_accounting(Some(Route::Downtown), RouteState::FailedAfterSetup, None, skip),
+            route_accounting(
+                Some(Route::Downtown),
+                RouteState::FailedAfterSetup,
+                None,
+                skip
+            ),
             RouteAccounting {
                 ran: false,
                 failed: true,

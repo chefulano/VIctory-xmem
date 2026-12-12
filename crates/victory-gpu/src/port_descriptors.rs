@@ -48,12 +48,15 @@ fn working() -> bool {
     IMAGE[2].load(Relaxed) > 0
 }
 
-/// The heap whose slots are marked: its slots, and the places in the title's
+/// The heap whose slots are marked: its slots (8-byte aligned for 8-slot SWAR
+/// draining), its chunk map (8-byte aligned), and the places in the title's
 /// code that last faulted on each of its 64 KiB blocks.
 struct Adopted {
     start: u64,
     count: usize,
-    slots: &'static [AtomicU8],
+    chunk_count: usize,
+    slots_u64: &'static [AtomicU64],
+    chunks_u64: &'static [AtomicU64],
     chunks: &'static [AtomicU8],
     writers: &'static [AtomicUsize],
     spans: std::sync::Mutex<std::collections::BTreeMap<u32, u32>>,
@@ -78,26 +81,35 @@ fn adopt_now(start: u64, count: u32) -> bool {
         return false;
     }
     let count = count as usize;
-    let leak =
-        |n: usize| -> &'static [AtomicU8] { Box::leak((0..n).map(|_| AtomicU8::new(0)).collect()) };
+    let chunk_count = count.div_ceil(CHUNK);
+    let leak_u64 = |n: usize| -> &'static [AtomicU64] {
+        Box::leak((0..n).map(|_| AtomicU64::new(0)).collect())
+    };
     // (Never freed: a store of the title's may be marking while the heap
-    // goes; a few MB at most.)
-    let slots = leak(count);
-    let chunks = leak(count.div_ceil(CHUNK));
+    // goes; a few MB at most. Padded to CHUNK=128 slots / 8 chunks so `take()`
+    // can scan and atomically clear 8 slots per `LOCK XCHG`.)
+    let slots_u64 = leak_u64(chunk_count * (CHUNK / 8));
+    let chunks_u64 = leak_u64(chunk_count.div_ceil(8));
+    let slots_ptr = slots_u64.as_ptr().cast::<AtomicU8>();
+    let chunks_ptr = chunks_u64.as_ptr().cast::<AtomicU8>();
+    // SAFETY: `chunks_u64` holds `>= chunk_count` zero-initialized bytes, leaked `'static`.
+    let chunks: &'static [AtomicU8] = unsafe { std::slice::from_raw_parts(chunks_ptr, chunk_count) };
     let writers: &'static [AtomicUsize] = Box::leak(
         (0..(count * 32).div_ceil(1 << 16))
             .map(|_| AtomicUsize::new(0))
             .collect(),
     );
-    MARKS.slots.store(slots.as_ptr().cast_mut(), Release);
-    MARKS.chunks.store(chunks.as_ptr().cast_mut(), Release);
+    MARKS.slots.store(slots_ptr.cast_mut(), Release);
+    MARKS.chunks.store(chunks_ptr.cast_mut(), Release);
     MARKS.start.store(start, Release);
     // Last: a store that sees a length sees the rest.
     MARKS.len.store(count as u64 * 32, Release);
     *adopted = Some(Adopted {
         start,
         count,
-        slots,
+        chunk_count,
+        slots_u64,
+        chunks_u64,
         chunks,
         writers,
         spans: Default::default(),
@@ -110,6 +122,11 @@ fn adopt_now(start: u64, count: u32) -> bool {
     );
     drop(adopted);
     true
+}
+
+/// Whether `start` is currently the adopted shader-visible view heap.
+pub(crate) fn is_adopted(start: u64) -> bool {
+    MARKS.len.load(Acquire) != 0 && MARKS.start.load(Acquire) == start
 }
 
 /// The heap at `start` goes: nothing more is marked for it.
@@ -152,9 +169,9 @@ pub(crate) fn mark(handle: u64) -> bool {
     unsafe {
         let chunk = &*MARKS.chunks.load(Relaxed).add(slot / CHUNK);
         (*MARKS.slots.load(Relaxed).add(slot)).store(1, Release);
-        if chunk.load(Relaxed) == 0 {
-            chunk.store(1, Release);
-        }
+        // The collector can clear an older chunk flag before this slot
+        // store becomes visible. Publish the chunk again after every slot.
+        chunk.store(1, Release);
     }
     thread_local! {
         static OURS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -179,25 +196,54 @@ pub(crate) fn take(start: u64) -> Option<Vec<(u32, u32)>> {
     let a = adopted.as_ref().filter(|a| a.start == start)?;
     let mut runs: Vec<(u32, u32)> = Vec::new();
     let mut n = 0u64;
-    for (c, chunk) in a.chunks.iter().enumerate() {
-        if chunk.load(Relaxed) == 0 {
+    let count_u32 = a.count as u32;
+    const WORDS_PER_CHUNK: usize = CHUNK / 8;
+    for (ci, chunk_word) in a.chunks_u64.iter().enumerate() {
+        let mut cw = chunk_word.load(Relaxed);
+        if cw == 0 {
             continue;
         }
-        // Cleared before its slots are read: a mark set meanwhile sets it again.
-        chunk.swap(0, AcqRel);
-        let first = c * CHUNK;
-        for (i, slot) in a.slots[first..(first + CHUNK).min(a.count)]
-            .iter()
-            .enumerate()
-        {
-            if slot.load(Relaxed) == 0 || slot.swap(0, AcqRel) == 0 {
-                continue;
+        while cw != 0 {
+            let b = (cw.trailing_zeros() >> 3) as usize;
+            cw &= !(0xffu64 << (b * 8));
+            let c = ci * 8 + b;
+            if c >= a.chunk_count {
+                break;
             }
-            let index = (first + i) as u32;
-            n += 1;
-            match runs.last_mut() {
-                Some((at, len)) if *at + *len == index => *len += 1,
-                _ => runs.push((index, 1)),
+            // Cleared before its slots are read: a mark set meanwhile sets it again.
+            a.chunks[c].swap(0, AcqRel);
+            let word_base = c * WORDS_PER_CHUNK;
+            let slot_base = (c * CHUNK) as u32;
+            for w in 0..WORDS_PER_CHUNK {
+                let sw = &a.slots_u64[word_base + w];
+                if sw.load(Relaxed) == 0 {
+                    continue;
+                }
+                let mut v = sw.swap(0, AcqRel);
+                if v == 0 {
+                    continue;
+                }
+                let base = slot_base + (w * 8) as u32;
+                if v == 0x0101_0101_0101_0101 && base + 8 <= count_u32 {
+                    n += 8;
+                    match runs.last_mut() {
+                        Some((at, len)) if *at + *len == base => *len += 8,
+                        _ => runs.push((base, 8)),
+                    }
+                    continue;
+                }
+                while v != 0 {
+                    let off = (v.trailing_zeros() >> 3) as u32;
+                    v &= !(0xffu64 << (off * 8));
+                    let index = base + off;
+                    if index < count_u32 {
+                        n += 1;
+                        match runs.last_mut() {
+                            Some((at, len)) if *at + *len == index => *len += 1,
+                            _ => runs.push((index, 1)),
+                        }
+                    }
+                }
             }
         }
     }
@@ -338,42 +384,58 @@ pub(crate) fn mark_range(to: u64, n: u64) -> u64 {
     if lo >= hi {
         return 0;
     }
+    let first = ((lo - start) / 32) as usize;
+    let count = (len / 32) as usize;
+    let end = ((hi - start).div_ceil(32) as usize).min(count);
+    if first >= end {
+        return 0;
+    }
+    if end - first < CHUNK {
+        // Lock-free fast path (99.9% of title table copies): `MARKS.slots` and
+        // `MARKS.chunks` are leaked `'static` allocations valid for `count` slots.
+        let slots_ptr = MARKS.slots.load(Relaxed);
+        let chunks_ptr = MARKS.chunks.load(Relaxed);
+        if !slots_ptr.is_null() && !chunks_ptr.is_null() {
+            for chunk in first / CHUNK..=(end - 1) / CHUNK {
+                let lo = (chunk * CHUNK).max(first);
+                let hi = ((chunk + 1) * CHUNK).min(end);
+                // SAFETY: `lo < hi <= count` and `chunk < count.div_ceil(CHUNK)`.
+                unsafe {
+                    for i in lo..hi {
+                        (*slots_ptr.add(i)).store(1, Release);
+                    }
+                    // Publish the chunk unconditionally after the slot stores so a
+                    // concurrent `take()` swap(0) cannot orphan them.
+                    (*chunks_ptr.add(chunk)).store(1, Release);
+                }
+            }
+            return (end - first) as u64;
+        }
+    }
     let adopted = ADOPTED.read().unwrap_or_else(|e| e.into_inner());
     let Some(a) = adopted.as_ref().filter(|a| a.start == start) else {
         return 0;
     };
-    let first = ((lo - start) / 32) as usize;
-    let end = ((hi - start).div_ceil(32) as usize).min(a.count);
+    let end = end.min(a.count);
     if first >= end {
         return 0;
     }
-    if end - first >= CHUNK {
-        let (mut lo, mut hi) = (first as u32, end as u32);
-        let mut spans = a.spans.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((&start, &stop)) = spans.range(..=lo).next_back()
-            && stop >= lo
-        {
-            if stop >= hi {
-                return (end - first) as u64;
-            }
-            spans.remove(&start);
-            lo = start;
+    let (mut lo, mut hi) = (first as u32, end as u32);
+    let mut spans = a.spans.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((&start, &stop)) = spans.range(..=lo).next_back()
+        && stop >= lo
+    {
+        if stop >= hi {
+            return (end - first) as u64;
         }
-        while let Some((&start, &stop)) = spans.range(lo..=hi).next() {
-            spans.remove(&start);
-            hi = hi.max(stop);
-        }
-        spans.insert(lo, hi);
-        return (end - first) as u64;
+        spans.remove(&start);
+        lo = start;
     }
-    for chunk in first / CHUNK..=(end - 1) / CHUNK {
-        let lo = (chunk * CHUNK).max(first);
-        let hi = ((chunk + 1) * CHUNK).min(end);
-        for slot in &a.slots[lo..hi] {
-            slot.store(1, Release);
-        }
-        a.chunks[chunk].store(1, Release);
+    while let Some((&start, &stop)) = spans.range(lo..=hi).next() {
+        spans.remove(&start);
+        hi = hi.max(stop);
     }
+    spans.insert(lo, hi);
     (end - first) as u64
 }
 
@@ -470,16 +532,25 @@ mod tests {
         let store = |slot: usize| {
             let a = ADOPTED.read().unwrap();
             let a = a.as_ref().unwrap();
-            a.slots[slot].store(1, Release);
+            // SAFETY: `slot < a.count`, `slots_u64` holds `>= a.count` bytes.
+            unsafe {
+                (*a.slots_u64.as_ptr().cast::<AtomicU8>().add(slot)).store(1, Release);
+            }
             a.chunks[slot / CHUNK].store(1, Release);
         };
         store(5);
         mark(start + 6 * 32 + 7);
-        mark(start + 300 * 32);
+        for s in 16..32 {
+            store(s);
+        }
+        store(300);
         store(999);
         mark(start - 32);
         mark(start + 1000 * 32);
-        assert_eq!(take(start).unwrap(), [(5, 2), (300, 1), (999, 1)]);
+        assert_eq!(
+            take(start).unwrap(),
+            [(5, 2), (16, 16), (300, 1), (999, 1)]
+        );
         assert_eq!(take(start).unwrap(), []);
         assert!(take(start + 32).is_none());
         let_go(start);

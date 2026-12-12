@@ -13,8 +13,24 @@ pub(super) const CHUNK_2M: usize = 2 << 20;
 /// write-combined allocations (< 4 MiB) stay monolithic VRAM.
 pub(super) const MIN_POOL_BYTES: u64 = 4 << 20;
 
-/// VRAM headroom reserved below `card_room` for dynamic paged pools (`7`+`15`).
+/// VRAM headroom reserved below `card_room` for dynamic paged pools (`7`+`15`)
+/// on >=16 GiB cards (`room >= 4 GiB`).
 const DEMAND_HEADROOM: u64 = 1 << 30;
+
+/// Effective demand-promotion headroom below `room`. Identical to
+/// [`DEMAND_HEADROOM`] (1 GiB) whenever `room >= 4 GiB` (all >=16 GiB cards);
+/// scales as `room / 4` on smaller rooms so 8-12 GiB cards keep ~1.0-1.4 GiB
+/// usable promotion space above baseline live VRAM without risking overflow.
+pub(super) fn demand_headroom(room: u64) -> u64 {
+    (room / 4).min(DEMAND_HEADROOM)
+}
+
+fn chunk_fits(live: u64, planned_bytes: u64, bytes: u64, room: u64) -> bool {
+    live.saturating_add(planned_bytes)
+        .saturating_add(bytes)
+        .saturating_add(demand_headroom(room))
+        <= room
+}
 
 /// Maximum bytes / chunks promoted in one CP DMA submit batch (`16 MiB`, or
 /// up to `64` 64 KiB chunks = `4 MiB` for `5w`).
@@ -36,6 +52,80 @@ pub(super) fn on() -> bool {
     })
 }
 
+/// Small-or-set collection of virtual 64 KiB page addresses mapped into one
+/// demand chunk, avoiding linear scans when a chunk is heavily aliased.
+#[derive(Clone)]
+enum ChunkViews {
+    Small(Vec<usize>),
+    Many(std::collections::HashSet<usize>),
+}
+
+impl Default for ChunkViews {
+    fn default() -> Self {
+        Self::Small(Vec::new())
+    }
+}
+
+impl ChunkViews {
+    const SMALL_LIMIT: usize = 16;
+
+    fn insert(&mut self, page_at: usize) {
+        match self {
+            Self::Small(v) => {
+                if v.contains(&page_at) {
+                    return;
+                }
+                if v.len() < Self::SMALL_LIMIT {
+                    v.push(page_at);
+                } else {
+                    let mut set = std::collections::HashSet::with_capacity(v.len() * 2);
+                    set.extend(v.drain(..));
+                    set.insert(page_at);
+                    *self = Self::Many(set);
+                }
+            }
+            Self::Many(s) => {
+                s.insert(page_at);
+            }
+        }
+    }
+
+    fn remove(&mut self, page_at: usize) {
+        match self {
+            Self::Small(v) => {
+                if let Some(pos) = v.iter().position(|&v| v == page_at) {
+                    v.swap_remove(pos);
+                }
+            }
+            Self::Many(s) => {
+                s.remove(&page_at);
+            }
+        }
+    }
+
+    fn to_vec(&self) -> Vec<usize> {
+        match self {
+            Self::Small(v) => v.clone(),
+            Self::Many(s) => s.iter().copied().collect(),
+        }
+    }
+
+    fn for_each(&self, mut f: impl FnMut(usize)) {
+        match self {
+            Self::Small(v) => {
+                for &x in v {
+                    f(x);
+                }
+            }
+            Self::Many(s) => {
+                for &x in s {
+                    f(x);
+                }
+            }
+        }
+    }
+}
+
 struct DemandPool {
     id: usize,
     window: usize,
@@ -49,7 +139,7 @@ struct DemandPool {
     holds: Box<[AtomicU32]>,
     /// Per chunk: title 64 KiB page base addresses currently mapped
     /// into this chunk (maintained on `shown`/`hidden`, read once on promotion).
-    views: Mutex<Vec<Vec<usize>>>,
+    views: Mutex<Vec<ChunkViews>>,
 }
 
 impl DemandPool {
@@ -224,7 +314,7 @@ pub(super) fn opened(id: usize, window: usize, bytes: u64, grain: usize) {
         chunks,
         state: (0..chunks).map(|_| AtomicU8::new(COLD)).collect(),
         holds: (0..chunks).map(|_| AtomicU32::new(0)).collect(),
-        views: Mutex::new(vec![Vec::new(); chunks]),
+        views: Mutex::new(vec![ChunkViews::default(); chunks]),
     });
     let mut pools = POOLS.write().unwrap_or_else(|e| e.into_inner());
     if pools.len() <= id {
@@ -249,7 +339,7 @@ pub(super) fn closed(id: usize) -> u64 {
     let views = pool.views.lock().unwrap_or_else(|e| e.into_inner());
     let prefix = ((id as u32) + 1) << 24;
     for list in views.iter() {
-        for &v in list {
+        list.for_each(|v| {
             let page = v >> 16;
             if page < PAGES {
                 let cur = FORWARD[page].load(Ordering::Relaxed);
@@ -258,7 +348,7 @@ pub(super) fn closed(id: usize) -> u64 {
                     ASKED[page / 64].fetch_and(!(1 << (page % 64)), Ordering::Relaxed);
                 }
             }
-        }
+        });
     }
     pool.card_bytes()
 }
@@ -289,10 +379,7 @@ pub(super) fn shown(id: usize, offset: u64, len: usize, at: usize) {
         if page >= PAGES {
             break;
         }
-        let slot = &mut views[chunk];
-        if !slot.contains(&page_at) {
-            slot.push(page_at);
-        }
+        views[chunk].insert(page_at);
         let tag = prefix | (chunk as u32);
         FORWARD[page].store(tag, Ordering::Release);
         if pool.state[chunk].load(Ordering::Acquire) == ON_CARD {
@@ -331,9 +418,7 @@ pub(super) fn hidden(id: usize, offset: u64, len: usize, at: usize) {
         if page >= PAGES {
             break;
         }
-        if let Some(pos) = views[chunk].iter().position(|&v| v == page_at) {
-            views[chunk].swap_remove(pos);
-        }
+        views[chunk].remove(page_at);
         let cur = FORWARD[page].load(Ordering::Relaxed);
         if cur & 0xff00_0000 == prefix {
             FORWARD[page].store(0, Ordering::Release);
@@ -459,9 +544,7 @@ fn promote_pass() -> bool {
                 }
                 let bytes = pool.chunk_bytes(c);
                 let live = LIVE_VRAM.load(Ordering::Relaxed);
-                if live.saturating_add(planned_bytes).saturating_add(bytes).saturating_add(DEMAND_HEADROOM)
-                    > room
-                {
+                if !chunk_fits(live, planned_bytes, bytes, room) {
                     any_deferred = true;
                     continue;
                 }
@@ -475,7 +558,7 @@ fn promote_pass() -> bool {
                     continue;
                 }
                 let mut views: Vec<usize> =
-                    pool.views.lock().unwrap_or_else(|e| e.into_inner())[c].clone();
+                    pool.views.lock().unwrap_or_else(|e| e.into_inner())[c].to_vec();
                 for &v in &views {
                     let _ = crate::watch::retire_guarded(v);
                 }
@@ -634,4 +717,55 @@ pub(super) fn line() -> Option<String> {
         DEFERRED_HOLD.load(Ordering::Relaxed),
         FAILED_MOVES.load(Ordering::Relaxed),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn demand_headroom_keeps_large_cards_unchanged_and_enables_8gb() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        // >=16 GiB cards (room >= 4 GiB) stay bit-for-bit identical at 1 GiB.
+        assert_eq!(demand_headroom(4 * GIB), DEMAND_HEADROOM);
+        assert_eq!(demand_headroom(8 * GIB), DEMAND_HEADROOM);
+        assert_eq!(demand_headroom(12 * GIB), DEMAND_HEADROOM);
+        assert!(chunk_fits(501 * MIB, 0, CHUNK_2M as u64, 8 * GIB));
+
+        // 8 GB card (8,176 MiB reachable -> 2,555 MiB room) gets ~638 MiB
+        // headroom, leaving ~1.38 GiB usable above 501 MiB baseline live VRAM
+        // (and ~1.01 GiB even alongside 384 MiB of static geometry).
+        let room_8gb = title_vram_room(8_176 * MIB, None);
+        let headroom = demand_headroom(room_8gb);
+        let usable_above_501 = room_8gb.saturating_sub(headroom).saturating_sub(501 * MIB);
+        assert!(usable_above_501 >= GIB, "usable={usable_above_501}");
+        assert!(usable_above_501 <= 1_536 * MIB, "usable={usable_above_501}");
+        assert!(chunk_fits(501 * MIB, 0, CHUNK_2M as u64, room_8gb));
+        assert!(chunk_fits(501 * MIB, GIB, CHUNK_2M as u64, room_8gb));
+        assert!(!chunk_fits(501 * MIB, 1_536 * MIB, CHUNK_2M as u64, room_8gb));
+    }
+}
+
+#[cfg(test)]
+mod chunk_views_tests {
+    use super::ChunkViews;
+
+    #[test]
+    fn chunk_views_promotes_dedups_and_removes_cleanly() {
+        let mut cv = ChunkViews::default();
+        for i in 0..40usize {
+            cv.insert(0x2000_0000 + i * 0x1_0000);
+        }
+        cv.insert(0x2000_0000);
+        assert!(matches!(cv, ChunkViews::Many(_)));
+        assert_eq!(cv.to_vec().len(), 40);
+        for i in 0..20usize {
+            cv.remove(0x2000_0000 + i * 0x1_0000);
+        }
+        let mut remaining = cv.to_vec();
+        remaining.sort_unstable();
+        let expected: Vec<usize> = (20..40usize).map(|i| 0x2000_0000 + i * 0x1_0000).collect();
+        assert_eq!(remaining, expected);
+    }
 }

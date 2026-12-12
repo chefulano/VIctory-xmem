@@ -17,7 +17,8 @@
 [![Last commit](https://img.shields.io/github/last-commit/lobomfz/VIctory-xmem)](https://github.com/lobomfz/VIctory-xmem/commits/main)
 
 VIctory xmem was created by [lobomfz](https://github.com/lobomfz).<br>
-It is now developed and maintained by [Tim van Oudheusden](https://github.com/Tim-van-Oudheusden) and [goldfishdev](https://github.com/goldfishdev).
+It is now developed and maintained by [Tim van Oudheusden](https://github.com/Tim-van-Oudheusden) and [goldfishdev](https://github.com/goldfishdev).<br>
+Special thanks to [Tommie Hansen](https://github.com/tommiehansen) for his extensive contributions across the project (hardware ray tracing, shader compiler and GPU/RADV fixes, Wine and HLE stability, setup and SDK reliability, and Xmemlauncher features and diagnostics), to [delacor](https://github.com/delacor) for his many fixes and improvements across GPU descriptors, shaders, vkd3d, controller input, and launcher tuning, to [LOCKhart07](https://github.com/LOCKhart07) and [dyshay](https://github.com/dyshay) for the original HWRT research and foundation, and to [all contributors](https://github.com/lobomfz/VIctory-xmem/graphs/contributors) and testers who keep pushing the project forward.
 
 </div>
 
@@ -42,11 +43,14 @@ Options go after `bash -s --`: `--dir <path>` picks the folder without asking, `
 
 ## Status
 
-Playable, and not finished. On the machine it is measured on, an RX 7900 XT at 2560x1440 (FSR 4 Balanced), the
-standardized `downtown` route runs at **34.2 fps average / 21.9 fps 1% low** with ray tracing on (and **40.1 fps /
-28.9 1% low** with ray tracing off), with textures arriving cleanly. Full results, hardware stack and PR benchmark
-instructions live in [`benchmarks/`](benchmarks/README.md) and under
-[How it runs here](#how-it-runs-here-2026-12-07). An RX 6900 XT (RDNA 2) runs it well too.
+Playable, and not finished. On the machine it is measured on, an RX 7900 XT at 2560x1440 (FSR 4 Quality, Series X
+profile, frame generation off), the standardized 6-minute `downtown` route on `main` runs at **44.4 fps average /
+24.8 fps 1% low** with hardware ray tracing on and **50.0 fps average / 32.0 fps 1% low** with ray tracing off, with
+`0` frames over 100 ms and textures arriving cleanly. On the bleeding-edge `unstable` branch, the newer HWRT and RADV
+optimizations bring that same 6-minute ray-traced route to **49.0–49.3 fps average / 31.2–31.9 fps 1% low** (and native
+4K without FSR to **26.7 fps average / 21.2 fps 1% low** on a 2-minute check). Full results, hardware stack and PR
+benchmark instructions live in [`benchmarks/`](benchmarks/README.md) and under
+[How it runs here](#how-it-runs-here-2026-12-11). An RX 6900 XT (RDNA 2) runs it well too.
 
 VIctory xmem supports every AMD RDNA generation: RDNA 2 (RX 6000), RDNA 3 (RX 7000) and RDNA 4 (RX 9000). lobomfz
 created it on an RX 9070 XT (RDNA 4); it is now developed and measured on an RX 7900 XT (RDNA 3), and a change stays
@@ -78,7 +82,7 @@ project does not help you get one.
 | Graphics card | An AMD card of the RDNA 2, RDNA 3 or RDNA 4 generation (RX 6000, RX 7000 or RX 9000). Measured on an RX 7900 XT with 20 GB (RDNA 3), confirmed on an RX 6900 XT (RDNA 2), and first written for an RX 9070 XT (RDNA 4). On RX 9000 cards set `VICTORY_CROSS_QUEUE_JOIN=0`, as the launcher suggests when it finds one. NVIDIA and Intel cards do not work, because the driver patch is for AMD's RADV driver. |
 | Resizable BAR | On, in the PC's firmware settings (often called "Resizable BAR" or "Above 4G decoding"). Without it the game's memory stays in RAM, which is slower. The launcher's Hardware & Tuning page shows whether it is on. |
 | RAM | 32 GB is what it is tested with. 16 GB is tight: the launcher notices it and suggests settings that use less memory, such as the Series S streaming heap (`VICTORY_TILE_HEAP_MB=3977`). |
-| Disk | About 20 GB free on top of the game dump: 9 GB for what gets built and 8 GB for prepared pipelines. Each update that changes the pipeline cache key adds another 8 GB folder until you prune the old one. |
+| Disk | About 20 GB free on top of the game dump: 9 GB for what gets built and 8 GB for prepared pipelines. Each update that changes the pipeline cache key adds another 8 GB folder until you prune the old one. Prefer an NVMe SSD for the game dump: SATA SSD streaming stalls were reported in [#636](https://github.com/lobomfz/VIctory-xmem/issues/636) (the comparison also changed the filesystem/cache state). |
 | Linux | Any recent distribution, with Flatpak for the launcher. Tested on Bazzite 45 with kernel 7.3.5. |
 | Steam with Proton | GE-Proton or Proton Experimental, installed through Steam. The scripts find it by themselves. Tested with GE-Proton11-16. Without Proton the system's Wine is used, which is untested here. |
 | The game | Your own dump, in a folder on your disk. |
@@ -142,6 +146,9 @@ left off at the next start. When fewer than 20,000 pipelines are known, the game
 presses Enter by itself, says so in a box at the bottom left, closes, prepares them and opens again. Leave it alone
 until then.
 
+If the game still stutters once pipelines are ready, see [Command-list workers](#command-list-workers) and
+[Direct GPU Descriptors](#try-the-descriptor-compatibility-path). Try one setting at a time.
+
 Saves, caches and logs all stay in the `local/` folder of your checkout.
 
 ### Other ways to install the launcher
@@ -172,7 +179,7 @@ flatpak install --user xmemlauncher-x86_64.flatpak
 Installed that way, the launcher looks for your checkout in a few usual places, such as `~/VIctory-xmem` and
 `~/Git/VIctory-xmem`. If it finds none, Download VIctory xmem… on Play & Status clones one; if it picks the wrong
 one, set it with Change…. From a terminal
-it starts with `flatpak run --user io.github.tim_van_oudheusden.Xmemlauncher`. The release has an x86_64 bundle only.
+it starts with `flatpak run --user io.github.tim_van_oudheusden.Xmemlauncher` (add `--play` to boot straight into the game without opening the launcher window). The release has an x86_64 bundle only.
 
 ### Without the launcher
 
@@ -308,8 +315,7 @@ Open Folder on the launcher's Play & Status page opens:
 local/data/7952987A/saves/0009000000000001/00000000-0000-0000-0000-00007952987a/
 ```
 
-Only `local/data` comes with the repository, empty. The game makes the folders under it the first time it opens its
-saves, so after your first start the whole path is there.
+`local/data` is created on demand by `./run.sh` (and is git-ignored), so you can symlink `local/data` or any subfolder under it to an external folder, or set `DATA_DIR=/path/to/data` in `run.conf` to store saves outside the checkout. The game makes the folders under it the first time it opens its saves, so after your first start the whole path is there.
 
 To use a save you already have, copy it into that folder while the game is closed. Before a first start the folder
 does not exist yet, so make it yourself:
@@ -323,8 +329,7 @@ folder per version. Copy all of them, as they are, from the same place in the ot
 older VIctory, without the `~`, are converted the next time the game starts.
 
 To back up your saves, run `./tools/backup-saves.sh`: it writes the saves and the game's settings to `saves-backup/`
-in this checkout and keeps the newest 10 (`--help` for more). Or copy that folder somewhere else. `git pull` and
-`./setup.sh` never touch it, because git ignores everything under `local/` except the empty `local/data` itself.
+in this checkout (dereferencing symlinks and honoring `DATA_DIR` from `run.conf`) and keeps the newest 10 (`--help` for more). Or copy that folder somewhere else. `git pull` and `./setup.sh` never touch it, because git ignores everything under `local/`.
 
 ## Settings you will probably want
 
@@ -351,6 +356,13 @@ Every other setting is listed under [All settings](#all-settings).
 `F1` in the game opens a menu with these settings: it shows what is in `run.conf`, writes a change there and leaves
 your other lines alone. Most changes apply at the next start, which the menu offers. `F3` hides the performance panel.
 Keyboard, mouse and Sony controllers are covered in [docs/CONTROLS.md](docs/CONTROLS.md).
+
+### Command-list workers
+
+Start with **Default (Auto)** under **Game Settings → Performance & Memory → Command-List Workers**. Once
+pipelines are ready, try a lower count if the game still stutters. For example, try **8** on a 16-thread CPU.
+Restart the game and compare the same scene. Select **Default (Auto)** to restore the automatic count.
+From a terminal, try a single launch with `./run.sh play VICTORY_LIST_JOBS=8`.
 
 ### Frame generation
 
@@ -394,10 +406,20 @@ it. If you would rather not post logs in public, send the file in a private mess
 | `the game is built from an older version: ...` | The code is newer than the build, as after `git pull`. Run `./setup.sh victory`, or Rebuild VIctory in the launcher. `RUN_STALE=1` starts the old build anyway |
 | `frame generation is not installed: ...` | `VICTORY_FIDELITYFX_FRAMEGEN=1` is set and its file is not there. Run `./setup.sh fsr4` |
 | The game does not start from Steam or a launcher and nothing shows | These messages also come as a desktop notification. Run `./run.sh play` in a terminal to read them |
+| Menus or benchmarks work, but story loading never finishes in Distrobox | Run `./run.sh play` on the host, not inside the build container. Check that the host audio service (PipeWire/PulseAudio) is available. Missing Wine audio libraries caused this symptom in [#619](https://github.com/lobomfz/VIctory-xmem/issues/619); not every loading hang has that cause. |
 | A build step fails | The last 30 lines of that step's log are printed. The full log is `deps/<name>.log` |
 | The log says the CPU reaches too little of the card's memory | Resizable BAR is off. Turn it on in the firmware settings |
 | The game is very slow or closes | Look at the newest file in `local/run/`. `local/run/last.log` always points at it |
-| Poor frame rate on a Ryzen 5800X3D or an RDNA 4 (RX 9000) card | Set `VICTORY_CROSS_QUEUE_JOIN=0` in `run.conf`. Cross-queue submission joining is on by default (`1`) and can cost a lot of frame rate on those setups |
+| Repeated `x86/split lock detection` / `bus_lock trap` messages (reported on Zen 5) | See [#570](https://github.com/lobomfz/VIctory-xmem/issues/570). These are kernel bus-lock diagnostics, not GPU resets. The kernel's [bus-lock documentation](https://docs.kernel.org/arch/x86/buslock.html) explains `split_lock_detect` and `kernel.split_lock_mitigate`. Changing these affects the entire host and weakens protection against bus-lock-induced denial of service; keep the defaults on shared systems. The report confirmed reduced log spam, not a measured FPS gain or crash fix. |
+| Poor frame rate on a 6-core CPU, Ryzen 5800X3D, or an RDNA 4 (RX 9000) card | Set `VICTORY_CROSS_QUEUE_JOIN=0` in `run.conf`. Cross-queue submission joining is on by default (`1`) and can cost a lot of frame rate on those setups |
+
+### Try the descriptor compatibility path
+
+If the game still stutters once pipelines are ready, try **Compatibility** under **Game Settings →
+Performance & Memory → Direct GPU Descriptors**. From a terminal, use `./run.sh play VICTORY_RECORDS_VSHARP=0`.
+This uses fallback buffer and texture descriptors. After restarting, let pipeline preparation finish and
+compare the same scene. Select **Default (Auto)** or remove the override from `run.conf` to restore automatic
+driver selection.
 
 If you are stuck, open an [issue](https://github.com/lobomfz/VIctory-xmem/issues) and attach the diagnostic report
 (or that log file), or send it privately to the maintainers on Fluxer. The next section says what else to include.
@@ -459,7 +481,7 @@ results, system stack and the copy-pasteable PR proof template ([`benchmarks/PR-
 
 `VICTORY_BENCH_ROUTE` moves the player along a fixed route built into VIctory (no mods needed, game build 1.0.2.1;
 credit in [THIRD-PARTY.md](THIRD-PARTY.md)). After a 15 s settle, once the ground and the car have streamed in, it
-stops the clock at 12:00, holds clear, sunny weather, turns off the wanted level and makes the player invincible:
+sets the clock to 12:00 by default, holds sunny weather, turns off the wanted level and makes the player invincible:
 
 - `downtown` is a noclip flight around a 2400 m square over the city (`-2600, -1000`) in a Dinka Blista with a
   sweeping camera, at 30 m/s and 40 m above the smoothed ground. One lap takes about 5 min 20 s. The first 30 s are
@@ -508,36 +530,51 @@ library:
 PYTHONPATH=launcher python3 -m unittest discover -s launcher/tests -v
 ```
 
-## How it runs here (2026-12-07)
+## How it runs here (2026-12-11)
 
 | | |
 |---|---|
 | CPU, GPU, RAM | Ryzen 7 7800X3D, RX 7900 XT 20 GB (ReBAR on), 32 GB |
 | System | Bazzite 45 (`bazzite-dx-gnome`, GNOME on Wayland), kernel `7.3.6-ogc4.1.fc45.x86_64` |
 | Runtime | `GE-Proton11-16`, patched Mesa `26.3.1` (RADV), patched `vkd3d-proton` (`71cae091`), FSR 4 SDK `v2.4.0` |
-| Settings | Series X profile, `2560x1440` full screen, FSR 4 `balanced`, `VICTORY_UI_PLANE=3840x2160`, uncapped |
+| Profile | `BENCH_PROFILE=buildwatch`: Series X, `2560x1440`, FSR 4 `quality`, frame generation off, uncapped (`VICTORY_PAGES=0`) |
 
-On the automated 6-minute `downtown` benchmark route (`330 s` measured after `30 s` skip, `BENCH_USE_CONF=1`):
+On the automated `downtown` benchmark route (`330 s` measured on 6-minute laps or `90 s` on 2-minute checks, after
+`30 s` warm-up skip), all with `0` frames over `100 ms`, `0` kernel GPU errors, and `0` clock gaps `> 1.4 s` during
+the measured route:
 
-- **Ray tracing ON (`cd7ed51`, `20261207-203350-rt-conf`):** **34.2 fps** average, **21.9 fps** 1% low (20.9–71.2 fps 1 s min/max), `6,748` draws/f, `gpu_wait 15.95 ms`, `14.2 GB` peak VRAM, `5.0 GB` RAM, `0` errors and `0` clock gaps `> 1.4 s` (`+4.1` avg / `+8.6` 1% low over the Dec 6 `b2676d6` baseline).
-- **Ray tracing OFF (`d50eae9`, `20261207-201920-nort-conf`, 90 s quick check):** **40.1 fps** average, **28.9 fps** 1% low (34.0–48.8 fps), `13.7 GB` peak VRAM, `4.6 GB` RAM.
+| Branch & mode | Run (commit) | Window | Avg FPS | 1% low | 0.1% low | Median / max ms | Draws/f | Peak VRAM / RAM |
+|---|---|---|---:|---:|---:|---|---:|---|
+| **`main` — HWRT ON** | `20261209-224941-rt-buildwatch` (`0540cc2`) | 330 s | **44.4** | **24.8** | 13.9 | 22.0 / 82.8 | 6,392 | 15.7 / 4.4 GB |
+| **`main` — RT OFF** | `20261208-202633-nort-buildwatch` (`a8ec875`) | 330 s | **50.0** | **32.0** | 20.0 | 20.2 / 87.0 | 6,634 | 15.3 / 4.5 GB |
+| `unstable` — HWRT ON (Wave 2) | `20261211-023141-rt-buildwatch` (`2f657ad`) | 330 s | **49.0** | **31.2** | 20.0 | 20.5 / 71.7 | 6,596 | 15.0 GB |
+| `unstable` — HWRT ON (Stage 6–7) | `20261210-141031-rt-buildwatch` (`e5a3eba`) | 330 s | **49.3** | **31.9** | 19.6 | 20.0 / 78.0 | 6,474 | 15.6 GB |
+| `unstable` — RT OFF (quick check) | `20261210-143318-nort-buildwatch` (`e5a3eba`) | 90 s | **50.6** | **35.7** | 24.6 | 19.6 / 59.3 | — | 15.8 GB |
+| `unstable` — Native 4K, HWRT ON | `20261211-012105-rt-conf` (`3f0dff5`) | 90 s | **26.7** | **21.2** | 16.3 | 37.3 / 62.0 | ~6,789 | 16.7 GB |
 
-See [`benchmarks/results/2026-12-07-rx7900xt-reference.md`](benchmarks/results/2026-12-07-rx7900xt-reference.md) for the
-full progression table and raw `bench_stats.txt` outputs, and [`benchmarks/README.md`](benchmarks/README.md) for how to
-run and attach benchmark proof to a pull request.
+- **Hardware ray tracing is now the default RT backend on `main`** (`a609056`, with automatic software fallback if the
+  GPU lacks DXR 1.1). Compared to software RT at the same 1440p FSR 4 Quality profile (`20261208-213348`: `36.7 fps`
+  avg / `22.6` 1% low), HWRT on `main` adds **+7.7 fps** while holding `981 MB` of HWRT structure memory (`0` losses
+  across `71.1M` BLAS lookups). A 2-minute check on `a609056` confirmed RT OFF unchanged on the unified HWRT cache
+  (`20261210-005311-nort-buildwatch`: `49.4 fps` avg, `33.7` 1% low, `15.1 GB` peak VRAM, `0` BLAS builds).
+- **On `unstable`**, the HWRT +5 FPS stack (`e5a3eba`) and Wave 2 RADV winsys/UM changes (`2f657ad`, `47.97 fps`
+  draw-normalized at 6.5k draws, `34.3 fps` lowest 1 s, `0` losses across `78.85M` BLAS lookups) bring ray-traced
+  1440p FSR 4 Quality nearly even with RT OFF, and Wave 1 (`3f0dff5`) unlocks true native 4K (`VICTORY_RENDER_SCALE=1.0`,
+  FSR off).
 
-The `run.conf` behind those figures, besides `GAME`:
+See [`docs/ARCHITECTURE-PERF.md`](docs/ARCHITECTURE-PERF.md) for the full telemetry logs behind every run,
+[`benchmarks/README.md`](benchmarks/README.md) for the reference progression table and how to run and attach benchmark
+proof to a pull request, and
+[`benchmarks/results/2026-12-07-rx7900xt-reference.md`](benchmarks/results/2026-12-07-rx7900xt-reference.md) for the
+earlier Dec 7 software-RT reference archive.
+
+The command behind the 1440p FSR 4 Quality runs above:
 
 ```sh
-CONSOLE=series-x
-VICTORY_OUTPUT=2560x1440
-VICTORY_FULLSCREEN=1
-VICTORY_FULLSCREEN_RES=2560x1440
-VICTORY_FSR=balanced
-VICTORY_BVH_BUILDER=1
-VICTORY_UI_PLANE=3840x2160
-VICTORY_FRAME_INTERVAL_MS=10
+./run.sh play VICTORY_BENCH=rt BENCH_PROFILE=buildwatch VICTORY_BENCH_MINUTES=6 VICTORY_BENCH_ROUTE=downtown BENCH_NO_RESTART=1
 ```
+
+Swap `VICTORY_BENCH=nort` for ray tracing off.
 
 ## What has been measured on this card
 
@@ -566,35 +603,56 @@ VICTORY_FRAME_INTERVAL_MS=10
 | `VICTORY_FULLSCREEN_RES=2560x1440` | Its size, if not the screen's |
 | `VICTORY_FSR=quality` | FSR 4 (`quality`, `balanced`, `performance`) to the `VICTORY_OUTPUT` size, after `./setup.sh fsr4` |
 | `VICTORY_FSR_SHARPNESS=0.0` | FSR RCAS sharpening strength (`0.0` to `1.0`, off at `0.0`) |
-| `VICTORY_RENDER_SCALE=1.0` | Internal render scale for the title's built-in upscaler on Series X when `VICTORY_FSR` is off (`0.5` to `1.0`; unset is `2/3`, `1.0` renders at true native `VICTORY_OUTPUT`) |
+| `VICTORY_XESS=quality` | Intel XeSS Super Resolution (`aa`, `ultra-quality`, `quality`, `balanced`, `performance`) to the `VICTORY_OUTPUT` size, after `./setup.sh xess`. Overrides `VICTORY_FSR` when set and runs via DP4a compute kernels on AMD RDNA 2/3/4, Intel Arc, and NVIDIA GPUs |
+| `VICTORY_XESS_HOST=1` | Without `VICTORY_XESS`: Intel XeSS serves the title's own upscaling at its own sizes on any profile (works on Series S 720p to 1080p too, after `./setup.sh xess`) |
+| `VICTORY_XESS_DIR=<dir>` | Folder containing `libxess.dll` (set automatically by `run.sh` from `deps/xess/` after `./setup.sh xess`) |
+| `VICTORY_XESS_MV=<x,y>`, `VICTORY_XESS_JITTER=<x,y>` | Optional velocity and jitter scale multipliers for Intel XeSS (default `1,1`), useful if testing motion-vector or jitter sign orientation |
+| `VICTORY_XESS_LOG=<level>` | Forward Intel XeSS internal messages to the log (`debug`, `info`, `warn`, `error`, or `1` for `info`; off by default) |
+| `VICTORY_RENDER_SCALE=1.0` | Internal render scale for the title's built-in upscaler on Series X when `VICTORY_FSR` and `VICTORY_XESS` are off (`0.5` to `1.0`; unset is `2/3`, `1.0` renders true native; internal render sizes above `2560x1440` automatically expand Pool 2 and transient page budgets, 16 GiB+ VRAM recommended at 4K) |
+| `VICTORY_POOL2_MB=<MB>`, `VICTORY_TRANSIENT_MB=<MB>` | Manual overrides for the title's Pool 2 (`2199`–`4095` MiB) and transient page pool (`710`–`4095` MiB, auto-relocating the transient page pointer array above `1024` MiB); normally sized automatically when internal render resolution exceeds `2560x1440` |
+| `VICTORY_VRS=<mode>` | Opt-in hardware Variable Rate Shading (`off`, `native`, `opaque_1x2`, `opaque_2x1`, `blended`, `opaque_1x2_blended_1x2`, `opaque_1x2_blended_2x2`, `force_opaque_2x2`, `force_opaque_2x2_blended_2x2`; default `off`). Blacklisted draws (UI, MSAA, quad-mask, screen passes, UAV/discard/oMask/sample-rate shaders) always stay at `1x1` |
 | `VICTORY_MIP_DROP=0` | Drop the finest `0`, `1` or `2` streamed mip bands across all streamed textures (`0`: default full detail) |
 | `VICTORY_FRAME_INTERVAL_MS=33` | Frame pacing: `33` caps at about 30 fps for steadier frame times, `10` leaves the frame rate uncapped here |
 | `VICTORY_BVH_BUILDER=0` | No ray tracing |
-| `VICTORY_BVH_HARDWARE=0` | Ray tracing without the card's own node test |
+| `VICTORY_HW_RT=0` | Force software ray tracing fallback (default `1`: DXR 1.1 hardware ray tracing on RDNA 2/3/4, with automatic software fallback if the GPU lacks DXR 1.1; see [docs/HWRT.md](docs/HWRT.md)) |
+| `VICTORY_HW_RT_GPU_DECODE=0` | Disable GPU compute decoding of Quant24 vertex buffers and rehydrated meshlet index buffers in HWRT (default `1`: runs `decode_quant24` and `decode_meshlet_ib` on the GPU, falling back to CPU decode if disabled) |
+| `VICTORY_BVH_HARDWARE=0` | Software ray tracing without the card's own node test |
 | `VICTORY_BVH_LOOKAHEAD=1` | Experimental, off by default. After serving shader faults, try to show up to four adjacent 4 MiB cells in existing in-place mirrors. Compare page faults, frame times and rendering against the same run with `0` |
+| `VICTORY_WEATHER=game\|fix\|varied` | Optional weather fixes for build 1.0.2.1. `game` (default) leaves stock weather untouched; `fix` repairs the title's 3 schedule bugs in place while preserving story and seasons (PengVIn `#1209`); `varied` cycles all weather types on the game clock (Darner / VI-Patch). Restart required; ignored for benchmark runs/routes. |
 | `VICTORY_AMBIENT_ALPHA=1` | Dust and particles indoors: their light volume is held to this multiple of the light around, so the walls' sky light does not turn them into white specks and haze (0: the title's own) |
 | `VICTORY_PAGES=1` | Enable dynamic 64 KiB page residency migration between RAM and VRAM (off by default: static 2 MiB VRAM pools `1w`/`5w` stay on VRAM via `VICTORY_STATIC_VRAM`, while disabling dynamic 64 KiB moves removes `anchor_va` GPU stalls and CPU touch waits) |
 | `VICTORY_STATIC_VRAM=0` | Keep static write-combined pools (`1w`/`5w`) as 64 KiB paged pools instead of contiguous 2 MiB-aligned VRAM allocations when card room has at least 2 GiB headroom |
-| `VICTORY_CROSS_QUEUE_JOIN=0` | On by default (`1`): joins ready submissions across console queues (Direct and Compute) into one `ExecuteCommandLists` batch. Can hurt frame rate badly on Ryzen 5800X3D and RDNA 4 (RX 9000) setups; set it to `0` there to restrict joining to one queue at a time |
-| `VICTORY_CORES=fast` | CPU thread placement (`fast`, `title`, `free`). Default `fast` binds title threads to the highest-L3 / fastest core class on hybrid or dual-CCD CPUs (leaving background workers free) and passes title affinity through untouched on uniform single-CCD CPUs; `free` drops all title affinity masks; `title` maps Xbox cores 0 to 13 onto distinct physical cores on CPUs with 14 cores or more |
+| `VICTORY_CROSS_QUEUE_JOIN=0` | On by default (`1`): joins ready submissions across console queues (Direct and Compute) into one `ExecuteCommandLists` batch. Can hurt frame rate badly on 6-core CPUs, Ryzen 5800X3D, and RDNA 4 (RX 9000) setups; set it to `0` there to restrict joining to one queue at a time |
+| `VICTORY_CORES=fast` | CPU thread placement (`fast`, `title`, `free`). Default `fast` binds title threads to the highest-L3 / fastest core class and pins background workers to secondary cores on hybrid or dual-CCD CPUs, while passing valid title affinity through untouched on uniform single-CCD CPUs (dropping masks that exceed the process's logical CPUs); `free` drops all title affinity masks and disables worker pinning; `title` maps Xbox cores 0 to 13 onto distinct physical cores on CPUs with 14 cores or more |
+| `VICTORY_RECORDING_THREADS=auto` | Parallel title command-recording worker threads (`auto`, `5`, `6`, `7`, `8`). Default `auto` scales to high-core-count CPUs (`8` on 24+ logical CPUs, `6` on 20–23, built-in `5` below 20 to avoid SMT contention on 6C/12T and 8C/16T hosts) on retail build 1.0.2.1 with async compute enabled; `5` leaves the title's built-in five threads untouched |
+| `VICTORY_RECORDING_ASYNC_COMPUTE=1` | Keep async compute enabled when `VICTORY_RECORDING_THREADS` raises recording workers above 5 (default `1`; `0` disables async compute for A/B comparison) |
 | `VICTORY_SSBO_VECTORIZE=0` | Keep `robustBufferAccess2` on SSBOs/UBOs instead of relaxing them to `VK_EXT_pipeline_robustness` `ROBUST_BUFFER_ACCESS_EXT` in `vkd3d-proton` (changes the pipeline cache key; off reuses the unvectorized cache) |
 | `VICTORY_PAGES_SEEN=1` | Title memory the card was shown and the processor never touched moves to the card too. Off by default |
 | `VICTORY_PAGE_AUDIT=1` | Measurement: a page that goes to the card is summed, and summed again from the card when the processor first reaches it or it comes down; the `page touches:` line counts the pages the card changed. Touch waits are longer with it, and pages move whole (as with `VICTORY_PAGE_COPIES=0`). Off by default |
 | `VICTORY_PAGE_READS=1` | Measurement: the `page reads:` line counts what asks the card to read title memory where it lies (geometry, descriptor tables, the buffers they name, ray-tracing structures, title buffers in place), by pool and by whether the pages were on the card or in RAM, and each pool's pages the card read lately by why they are where they are. Every such ask looks its pages up. Off by default |
 | `VICTORY_PAGE_COPIES=0` | A page that goes to the card moves there whole, and back at the processor's next touch, which waits for the move. By default it gets a copy on the card and keeps its own memory, and no touch waits |
-| `VICTORY_TITLE_VRAM_MB=<MB>` | The card's room for title memory. By default what the processor reaches of the card minus 12 GiB (8 GiB on a 20 GB card), at least 1 GiB |
+| `VICTORY_TITLE_VRAM_MB=<MB>` | The card's room for title memory. By default what the processor reaches of the card minus 12 GiB on >14 GiB cards (8 GiB on a 20 GB card), or `5/16` of reachable VRAM on <=14 GiB cards (~2.5 GiB on an 8 GB card), clamped to `[1 GiB, reached - 4 GiB]` |
 | `VICTORY_ONWARD_MB=<MB>` | How far past the address of a root buffer the card is shown the title's memory as it is mapped (64; 4 to 1024, and 1024 is what it was). Fewer pages are written into the card's page tables with less; 16 was tried and showed more flicker and wrong textures for no gain. Geometry or textures that are missing or wrong with the default and right with 1024 are read further on than that |
 | `VICTORY_TEXTURE_ROOM_PERCENT`, `VICTORY_TEXTURE_ROOM_CAP_PERCENT` | Where new host textures stop (86, or 90 on >=16 GiB budgets) and the hard cap (92, or 94 on >=16 GiB budgets), in percent of the card's budget |
 | `VICTORY_TEXTURE_KEEP=line` | Idle texture copies are let go by the room line instead of at a fixed 80/86/92 %. Needed with a room line under 80. Off by default |
 | `VICTORY_LATE_MOST=<n>` | Host lists in flight before a submission waits for them (512; 64 to 1024) |
 | `VICTORY_PRESENT_PACE=0` | On by default. Paces each non-framegen `Present` against the prior presented frame's GPU landing (after submitting the current frame's copy list) to prevent back-to-back 2x frame-time combs while keeping the GPU fed |
-| `VICTORY_SKIP_BINK=1` | Skip the title's movies that play once (logos, intro); `all` skips the looping menu backgrounds too (they stay dark). Off by default |
+| `VICTORY_SKIP_BINK=1` | Legacy alias for intro-only skipping (`all` also falls back to intro-only). Broad skipping can crash in-game videos (#358); prefer `VICTORY_SKIP_INTRO=1`. Off by default |
 | `VICTORY_SKIP_INTRO=1` | Skip only the intro movie, straight to the menu (the other movies play) |
-| `VICTORY_WARM=0` | Open the game without preparing pipelines first; they are made at first use |
+| `VICTORY_WARM=0\|all` | `0`: open the game without preparing pipelines first (made at first use). Unset: warms the early-use startup subset (`config/early-pipelines.seed.txt` + learned `early-pipelines.txt`) before play, leaving the tail for idle background warming. `all`: warm the entire catalog synchronously |
+| `VICTORY_WARM_ALL=1` | With `./run.sh warm`: warm the entire pipeline catalog instead of the default early-use subset (`--used`) |
+| `VICTORY_WARM_REST=0` | Disable the idle (`Nice=19`, `CPUSchedulingPolicy=idle`) background `um-warm-rest.service` tail-warming job launched after a clean non-benchmark play exit |
+| `VICTORY_PSO_PRELOAD=0` | Disable background RAM preloading of early `.pso` blobs (up to 256 MiB, scaled down on low-RAM hosts) during game startup |
+| `VICTORY_GFX12_HIZ_WA=0` | Opt out of the default `radv_gfx12_hiz_wa=partial` RDNA 4 (GFX12) HiZ workaround exported by `run.sh` (no-op on RDNA 2/3; any explicit `radv_gfx12_hiz_wa` env var always wins) |
 | `VICTORY_MESH_ONE_DIM=0` | Indirect mesh records with a zero second or third count run no group, as before (beaches shaded black). By default they run as their first count alone |
 | `VICTORY_THIN_URGENT=0` | Lists the title submitted wait behind lists still being recorded, as before. By default they are translated first |
 | `VICTORY_DSTORAGE_ORDER=fair`, `VICTORY_DSTORAGE_WAKE=all` | DirectStorage shares its workers between queues and wakes them all for a read, as before. By default the oldest batch goes first and one worker wakes for each read |
 | `VICTORY_DSTORAGE_LIBDEFLATE=0` | On by default: DirectStorage zlib streams are inflated by libdeflate (C, MIT; Rust bindings libdeflater, Apache-2.0; pinned 1.26.1) in one call instead of by zlib-rs. Set to `0` to revert to zlib-rs |
+| `VICTORY_BCPACK_SCALAR=1` | Force the scalar BCPack decoder instead of the default AVX2/SSE4.1/SSSE3 SIMD path |
+| `VICTORY_DETILE_AVX2=1` | Opt-in zero-alloc AVX2 64 KiB BCn texture detiling (default off; preserves legacy detile path by default; aimed at low-power/CPU-limited systems) |
+| `VICTORY_SKIP_SDK_CHECK=1` | Skip the `clang-cl`/`lld-link` Windows SDK compiler probe in `build.sh`/`setup.sh` (still checks `VC` and `Windows Kits` exist) |
+| `VICTORY_SKIP_LIB32_CHECK=1` | Skip the old-WoW64 32-bit `glibc`/`FreeType` check before creating a fresh Wine prefix in `setup.sh prefix` |
+| `PATCHED_WINESERVER=/path/to/wineserver` | Explicit wineserver override for the selected Wine runtime. Must match the client's protocol version. Do not mix Wine builds in a running prefix; close its other sessions before switching. |
 | `VICTORY_CARD_DIRTY_SCAN=1` | Every copy in the card's memory is walked at each submission, as before. By default only the copies touched since the last one |
 | `VICTORY_QUAD_GUARD=1` | Pixel quad reads give 0 from lanes that did not run the block, for glass that flashes colored blocks. Changes the shader cache key. Off by default |
 | `VICTORY_POOL_MOVE=0` | On by default (`1`): relocate live textures out of sparse/draining 64 MiB texture blocks so fragmented heaps empty and return to the driver (`VICTORY_POOL_MOVE_MB`, default `128`, sets the pressure budget). Set to `0` to disable |
@@ -602,46 +660,69 @@ VICTORY_FRAME_INTERVAL_MS=10
 | `VICTORY_DIRECT_ALIAS=0` | Disable zero-copy `R32_UINT` / `R32_TYPELESS` to `R9G9B9E5_SHAREDEXP` relaxed format casting (`CreateCommittedResource3`) and fall back to duplicate host alias textures + copies. On by default when the driver supports it |
 | `VICTORY_DEMAND_VRAM=0` | Disable demand-promoted VRAM for large write-combined unified-memory pools (`1w` at 2 MiB huge-page chunks, `5w` at 64 KiB physical pages, starting in system RAM and promoting only GPU-read pages to VRAM) and fall back to monolithic static VRAM (`VICTORY_STATIC_VRAM`). On by default |
 | `NOSAM=1` | RADV keeps its command buffers and uploads in system memory (`RADV_PERFTEST=nosam`). Off by default: the picture flickers less without it |
-| `KEEP_FREE=<MiB>` | RAM left to the system when the game's memory cap is set (8192) |
+| `KEEP_FREE=<MiB>` | RAM left to the system when setting the game's memory cap (2048 on hosts with up to 18 GiB of RAM, 8192 above that) |
 | `MUTE=1` | No sound |
 | `LSFGVK_PROFILE=<profile>` | [lsfg-vk](https://lsfg-vk.dev) 2.x frame generation with that profile of its `conf.toml` (`LSFG_PROCESS=<entry>` for lsfg-vk 1.0; `run.sh` then sets `VICTORY_LSFG_V1_BRIDGE=1`, which gives the game's Vulkan device the surface and swap chain extensions that version looks for). Off by default |
 | `VICTORY_MENU=0` | No settings menu on `F1`. Its rows, descriptions and defaults come from `run.conf.default`; it edits `run.conf`. In it, `F10` saves and restarts the game |
-| `VICTORY_PANEL=full` | The performance panel: `full`, `compact`, `fps` or `off` (`F3` hides it, `Shift+F3` steps through) |
+| `VICTORY_PANEL=full` | The performance panel: `full`, `compact`, `fps` or `off` (`F3` hides it, `Shift+F3` steps through modes, `F3+Arrows` moves corner, `F3+ +/-/0` resizes, `F3+R` resets rolling lows/hitches) |
+| `VICTORY_PANEL_LOCATION=topleft` | Performance panel startup location: `topleft`, `topright`, `bottomleft`, `bottomright`. Shorthand `tl`,`tr`,`bl`,`br` also accepted |
 | `VICTORY_LOG=info` | Log level: `info`, `warn`, `error`, `off` |
 | `VERBOSE=1` | Wine, vkd3d-proton and DXVK log lines back on (off by default) |
-| `VICTORY_PRESET=<name>` | `potato`, `low`, `medium`, `high` or `ultra`: the settings of `presets/<name>.conf` under those of `run.conf` and the command line |
+| `VICTORY_PRESET=<name>` | `potato`, `low`, `medium`, `high`, `ultra` or `custom`: a named preset loads `presets/<name>.conf` under `run.conf` and the command line; `custom` leaves all settings purely to `run.conf` (selected automatically by Xmemlauncher and the `F1` menu when you edit any preset setting) |
 | `VICTORY_FIDELITYFX_FRAMEGEN=1` | AMD frame generation on the frames FSR 4 upscales (needs `VICTORY_FSR` and `./setup.sh fsr4` once more for its DLL). Off by default. **Set it together with `VICTORY_FIDELITYFX_FRAMEGEN_DIRECT=1` and `VICTORY_UI_PLANE=3840x2160`**: see [Frame generation](#frame-generation) |
 | `VICTORY_FIDELITYFX_FRAMEGEN_DIRECT=1` | With frame generation: frames are generated on our own queue, without AMD's proxy swap chain; the real frame is shown half a frame after the generated one. **Set it whenever frame generation is on**: the proxy costs about a quarter of the rendered frames here |
 | `VICTORY_FIDELITYFX_FRAMEGEN_DEBUG=<flags>` | Frame generation's debug flags; the log counts replaced and missing inputs |
 | `VICTORY_PRESENT_TIMING=1` | Logs each present: time in Present, generated frames, display timestamps |
 | `VICTORY_FSR_HOST=1` | Without `VICTORY_FSR`: PC FSR 4 serves the title's own upscaling at its own sizes, on any profile |
-| `VICTORY_UI_PLANE=3840x2160` | The interface on a 4K plane of its own over the scene, with FSR too. **Set it whenever frame generation is on**: without it the interface glitches. At `VICTORY_OUTPUT=1920x1080` without FSR a split plane is on by default (`VICTORY_UI_PLANE=0` for none) |
+| `VICTORY_UI_PLANE=3840x2160` | The interface on a 4K plane of its own over the scene, with FSR too. **Set it whenever frame generation is on**: without it the interface glitches. Regular Series X play at `2560x1440` defaults to the 4K plane to keep map selections aligned (#887), including with FSR. Fixed benchmark profiles retain their previous defaults. At `1920x1080` without FSR a split plane is on by default. `VICTORY_UI_PLANE=0` opts out. |
 | `VICTORY_PILLARBOX=1` | With `VICTORY_FULLSCREEN=1`: black bars on a screen that is not 16:9 |
-| `VICTORY_HDR=1` | HDR10 output: the game is told the display is HDR (`VICTORY_HDR_NITS`, 1000, is the peak brightness it is told) and presents PQ/BT.2020. Needs an HDR display and a surface that presents HDR (e.g. `gamescope --hdr-enabled`); without one the log says so and the frame goes out as SDR. Off by default; not tried on the test machine |
-| `VICTORY_KBM_PC=1` | PC-style keyboard and mouse layout (`VICTORY_MOUSE_SENS`, `VICTORY_MOUSE_INVERT_Y=1`); see [docs/CONTROLS.md](docs/CONTROLS.md) |
+| `VICTORY_ULTRAWIDE=1` | Enable native ultrawide / custom aspect-ratio patching (`21:9`, `32:9`, `16:10`) on build 1.0.2.1; allows custom `<w>x<h>` values in `VICTORY_OUTPUT` (e.g. `3440x1440`, `2560x1080`, `5120x1440`, `2560x1600`) with corrected horizontal FOV, HUD layout, and map cursor bounds (default `0`, leaving 16:9 untouched) |
+| `VICTORY_HUD_SCALE=1.0` | Optional HUD scale multiplier when `VICTORY_ULTRAWIDE=1` (`0.8` to `1.5`, default `1.0`) |
+| `VICTORY_HDR=1` | HDR10 output: the game is told the display is HDR (`VICTORY_HDR_NITS`, 1000, is the peak brightness it is told) and presents ST.2084 PQ/BT.2020, including two-plane 4K SDR UI and F3/F1 HUD compositing at 203-nit reference white. Needs an HDR display with `VICTORY_WAYLAND=1` (sets `DXVK_HDR=1` automatically) or `gamescope --hdr-enabled`; without one the log says so and the frame goes out as SDR. Off by default |
+| `VICTORY_WAYLAND=1` | Opt-in native Wayland Wine driver (`WINE_GRAPHICS_DRIVER=wayland`, `WINE_USE_EGL=1`, `WINE_DISABLE_FULLSCREEN_HACK=1`) for direct Wayland VRR and desktop HDR10 without Gamescope (requires a Wayland session and Proton with `winewayland.drv`, e.g. GE-Proton). Off by default (`0` = X11/XWayland). Skipped automatically inside Gamescope unless `--expose-wayland` is active |
+| `VICTORY_WAYLAND_MONITOR=<output>` | Optional primary output connector for native Wayland (e.g. `DP-1`, `HDMI-1`; sets `WAYLANDDRV_PRIMARY_MONITOR`). Unset or `auto` uses automatic selection |
+| `VICTORY_PRESENT_MODE=<mode>` | Optional Vulkan swapchain present mode (`auto`, `mailbox`, `fifo`, `immediate`, `fifo_relaxed`, `fifo_latest_ready`; sets `VKD3D_SWAPCHAIN_PRESENT_MODE`). `auto`/`mailbox` is recommended for VRR (avoids compositor present-wait stalls); `fifo` enforces strict 1:1 VSync capped at monitor refresh rate; `immediate` allows tearing where supported |
+| `VICTORY_NATIVE_INPUT=0` | On by default (`1`): context-aware PC keyboard/mouse bindings (`config/native-keys.default.txt`, override with `VICTORY_NATIVE_KEYS=<file>`, `VICTORY_KEYBOARD_EVENTS=0\|1\|log`), direct 1:1 mouse camera, native world-map mouse, and aircraft/vehicle controls. Set `=0` for the fallback or static (`VICTORY_KBM_PC=1`) pad layouts; see [docs/CONTROLS.md](docs/CONTROLS.md) |
+| `VICTORY_MOUSE_CAMERA=direct` | Mouse camera mode: `direct` (default, 1:1 raw look hook without stick smoothing/deadzone; `VICTORY_MOUSE_SENS`, `VICTORY_ADS_SENS`, `VICTORY_MOUSE_CAMERA_SENS`, `VICTORY_MOUSE_INVERT_Y=1`) or `stick` (emulated right stick). Hold `Left Alt` for 360° right-stick minigame drag |
+| `VICTORY_MOUSE_SINK=0` | Opt-out for the dedicated raw mouse input thread (on by default: registers `RIDEV_INPUTSINK` on a hidden window thread so raw mouse packets reach direct camera look immediately instead of clumping on the title's ~40 ms message pump; set `=0` to keep `WM_INPUT` on the title window) |
+| `VICTORY_MAP_MOUSE=full` | World map mouse control: `full` (default: real cursor, click=`A`, drag pan, cursor-pivot scroll zoom, RMB=`B`, MMB=`X`, X1/X2=`LB`/`RB`; `VICTORY_MAP_DRAG_SENS`, `VICTORY_MAP_DRAG_INVERT=1`, `VICTORY_MAP_WHEEL_INVERT=1`), `wheel` (scroll zoom only), or `0` (off) |
+| `VICTORY_VEHICLE_AUTO_CENTER=auto` | Vehicle camera auto-center: `auto` (default, 1.5 s hold after mouse movement), `off` (never auto-centers), or `on` (stock behavior). Press `F8` in-game to cycle live |
+| `VICTORY_LMB_MELEE=1` | Off by default: on foot while unarmed, LMB also presses `X` (melee punch) |
+| `VICTORY_PROMPTS=auto` | On-screen button prompts: `auto` (default: PlayStation for connected DualSense/DualShock or Sony flags, Xbox for XInput/HID gamepads, else PC keyboard keycaps), `xbox` (stock), `keyboard` (PC keycaps), or `playstation` (PS symbols) |
+| `VICTORY_KBM_PC=1` | Static controller-style PC keyboard/mouse layout when paired with `VICTORY_NATIVE_INPUT=0` (setting `VICTORY_KBM_PC=1` alone keeps Native PC mode active); see [docs/CONTROLS.md](docs/CONTROLS.md) |
+| `VICTORY_PAD_FOCUS=0` | On by default (`1`): physical controller input is neutral while the window is unfocused, without disconnecting the controller. Set `0` to accept input while unfocused. |
+| `VICTORY_ONE_PAD=0` | On by default (`1`): merge keyboard and host controllers into one persistent gamepad. Set `0` to expose individual controllers and a stand-in only when none are connected. |
+| `VICTORY_DEBUG_PAD=1` | Diagnostic: logs stand-in pad state changes; see [docs/CONTROLS.md](docs/CONTROLS.md) |
+| `VICTORY_INPUT_TIMING=1` | Diagnostic: logs one bounded 1 s GameInput timing aggregate per second (poll/source/publish/callback/lock/backlog microseconds; no input values logged). Off by default |
 | `VICTORY_DUALSENSE=1` | DualSense on USB: light bar, adaptive triggers and haptics as the PS5 build sends them (`VICTORY_HAPTICS_GAIN_DB`, 8), with its notch on R2 in vehicles, its split of rumble between the motors and vibration per zone (`VICTORY_PAD_EFFECTS_LOG=1` logs each change of a trigger's effect) |
 | `VICTORY_DUALSHOCK=1` | DualShock 4: light bar colours |
 | `VICTORY_RUMBLE_GAIN=2` | Controller motor strength (0.5 to 8); `VICTORY_DUALSENSE_RUMBLE=0` leaves a Sony controller's motors alone |
 | `VICTORY_LOD_SCALE`, `VICTORY_SMALL_CULL`, `VICTORY_VEHICLE_LOD_BIAS` | How far detailed models reach (0.05 to 1.0), when small objects are left out (1.0 to 16.0), how soon far vehicles are simplified. Fewer draws, more pop-in |
-| `VICTORY_LOW_SHADOWS`, `VICTORY_SHADOW_CASCADES`, `VICTORY_SHADOW_DIST`, `VICTORY_GRASS_SHADOWS`, `VICTORY_SHADOW_EXTRAS`, `VICTORY_LOW_VOLUMETRIC`, `VICTORY_VOLUMETRIC_QUALITY`, `VICTORY_TREE_QUALITY`, `VICTORY_TREE_TESS`, `VICTORY_FOLIAGE_TIER`, `VICTORY_TESS_LOW`, `VICTORY_ITER_TIER`, `VICTORY_WORLD_DIST_SCALE` | The engine's own shadow, volumetric, foliage and world distance settings; values and what each does are in `run.conf.default`. Unset: the title's own |
+| `VICTORY_LOW_SHADOWS`, `VICTORY_SHADOW_CASCADES`, `VICTORY_SHADOW_DIST`, `VICTORY_GRASS_SHADOWS`, `VICTORY_SHADOW_EXTRAS`, `VICTORY_LOW_VOLUMETRIC`, `VICTORY_VOLUMETRIC_QUALITY`, `VICTORY_TREE_QUALITY`, `VICTORY_TREE_DIST_SCALE`, `VICTORY_TREE_TESS`, `VICTORY_FOLIAGE_TIER`, `VICTORY_TESS_LOW`, `VICTORY_ITER_TIER`, `VICTORY_WORLD_DIST_SCALE` | The engine's own shadow, volumetric, tree/foliage and world distance settings; values and what each does are in `run.conf.default`. Unset leaves the title's own except `VICTORY_TREE_QUALITY` and `VICTORY_FOLIAGE_TIER`, which default to Ultra (`3`) on Series X to push out the 3D-to-impostor tree switch and unlock the sharpest octahedral impostor tier (`title` restores stock; Series S keeps stock) |
 | `VICTORY_GLASS_DITHER_OFF=1`, `VICTORY_GLASS_DIRT_OPACITY=0.4`, `VICTORY_KILL_CONTINUE=1` | House window glass: no stripes that blink every other frame, no grey drips, no frosted-glass lines. Each changes the shader cache key. Off by default |
 | `VICTORY_WARM_JOBS=<n>`, `VICTORY_WARM_SYNC=1` | Processes that prepare pipelines (half the processors, at most 16; lower it if preparing stalls); sync each prepared file to the disk as before |
+| `VICTORY_LIST_JOBS=<n>` | Threads that translate command lists during play. Accepts 1–16 and uses at most the available logical CPUs. Automatic uses up to 10 |
 | `VICTORY_KEEP_HOST_BUFFERS=0` | On by default. Keeps host list and prelude command memory instead of recreating allocators every 60 s while VRAM stays within 92% of budget, avoiding AMDGPU GPUVM unmap/TLB flush bursts |
 | `VICTORY_BATCH_FINAL=0`, `VICTORY_RENEW_IN_PASS=0` | Both on by default: keep indirect clamp batches across title barriers that do not finalize indirect arguments, and fold the list's first budget renewal into its single-group clamp pass |
+| `VICTORY_INDIRECT_BATCH_WIDE=0`, `VICTORY_INDIRECT_BATCH_SOURCES=8` | Wide 1,024-job / 4-source chunked indirect clamp table is on by default (`VICTORY_INDIRECT_BATCH_WIDE=0` returns to 256-job tables; `VICTORY_INDIRECT_BATCH_SOURCES=8` widens to 8 sources per table) |
+| `VICTORY_INDIRECT_SPLIT_AFTER_WRITE=0` | On by default. Reclamps indirect draw and mesh arguments after compute writes to avoid reusing stale culling counts. |
 | `VICTORY_RECORD_PLACES=0`, `VICTORY_RECORD_RANGES=0` | Both on by default (`1`): textures read their slot-table places from their record (`2` for typed buffers too when ranges are off), and raw/constant buffers read their address range from their record without the host range table. Changing either changes the shader cache key |
+| `VICTORY_RECORDS_VSHARP=0` | On by default when `VK_EXT_descriptor_heap` 32-byte raw buffer `V#` probe succeeds (`VICTORY_RECORDS_COPY` and `VICTORY_RECORD_RANGES` on): embeds `heap_copy`, `uav_aside`, and `aside` table slots inside `HostHeap` with direct hardware 16-byte raw `V#` descriptors so buffer loads/stores skip `record_carried` indirection and software bounds checks. Changes the shader cache key |
+| `VICTORY_RECORDS_TSHARP=0` | On by default when `VICTORY_RECORDS_VSHARP` and the 32-byte `T#` staging probe succeed: mirrors live canonical texture and typed-buffer descriptors directly at `+TSHARP_DELTA` inside `HostHeap` so shaders skip `RECORDS_SELF -> heap_copy.word3 -> HostHeap[slot]` SMEM indirection. Changes the shader cache key |
 | `VICTORY_EARLY_DEPTH=0` | On by default: emit `ForceEarlyDepthStencil` on every pixel shader that asks for early depth without exporting depth/stencil/coverage (`0`: cell-window prepass only). Changes the shader cache key |
 | `VICTORY_CACHE_PRUNE=1` | Off by default: have `victory shaders` remove translations unused for 14+ days and `victory warm` remove older pipeline-cache key folders (keeping the newest) |
 | `VICTORY_BENCH=rt`, `VICTORY_BENCH=nort` | A benchmark run with fixed settings (4K, FSR quality, `VICTORY_FRAME_INTERVAL_MS=0`, ray tracing on or off) that closes itself after `VICTORY_BENCH_MINUTES` (5); writes `bench_stats.txt`, `bench_results.txt` ([PortWatch](https://portwatch-vi.xyz/lab/#report)), `buildwatch_report.txt` and `buildwatch_benchmark.json` ([BuildWatch](https://buildwatch.online/)) under `local/benchmark/`. The `F1` menu's benchmark rows start the same run. Add `BENCH_NO_RESTART=1` to exit instead of restarting into normal play, `BENCH_PROFILE=buildwatch` for BuildWatch's 1440p FSR quality profile (`*-buildwatch/`), or `BENCH_USE_CONF=1` to keep your `run.conf` resolution/FSR/console settings (`*-conf/`, marked non-PortWatch) |
+| `VICTORY_METER_OCCLUDED=1` | The frame meter also counts frames the swap chain did not show because the window is covered, for timing runs behind other windows. Off by default |
 | `VICTORY_BENCH_ROUTE=downtown` | Fixed benchmark route (`downtown` for reproducible comparisons, or experimental `drive`); see [Benchmark routes](#benchmark-routes) |
+| `VICTORY_BENCH_HOUR=<0..23>` | Route starting hour (default `12`). The clock keeps running. |
+| `VICTORY_BENCH_WEATHER=<name>` | Weather held during a route (ASCII letters, digits and underscores; default `sunny`) |
+| `VICTORY_BENCH_SETTLE_S=<0..120>` | Whole seconds between player appearance and route setup (default `15`) |
+| `VICTORY_BENCH_SKIP_S=<0..120>` | Seconds excluded from route results (default `30`). Keep this shorter than the run. |
 | `VICTORY_BENCH_GROUND_WAIT=<60..300>` | Ground-streaming wait timeout in seconds before route timing starts (default `60`; use the same value in both A/B arms on cold-cache runs) |
-| `VICTORY_BENCH_HOUR=<0..23>` | Clock hour (`0` to `23`, default `12`) held by `VICTORY_BENCH_ROUTE` so benchmark runs can target reproducible day or night scenes |
-| `VICTORY_BENCH_WEATHER=<name>` | Weather type name (ASCII, default `sunny`) held by `VICTORY_BENCH_ROUTE` |
-| `VICTORY_BENCH_SETTLE_S=<0..120>` | Seconds (`0` to `120`, default `15`) to wait after the player enters the world before starting `VICTORY_BENCH_ROUTE` setup |
-| `VICTORY_BENCH_SKIP_S=<0..120>` | Initial seconds (`0` to `120`, default `30`) excluded from `VICTORY_BENCH_ROUTE` frame-rate summary figures |
-| `VICTORY_AUTO_ENTER=1` | Taps Enter past the title start screen on plain play runs too (stops automatically as soon as menus or the world draw `>= 100` calls/frame; up to 5 minutes) |
+| `VICTORY_AUTO_ENTER=1` | Taps Enter past the title start screen on plain play runs too (stops permanently once menus or the world draw `>= 100` calls/frame for 8 consecutive frames; up to 5 minutes) |
 | `VICTORY_KEYS=1` | Log game-side keyboard events as the title reads them |
 | `VICTORY_KEYS_FILE=<file>` | Diagnostics build: holds the keys the file names, to drive a running game from a shell |
-| `VICTORY_DSP_CONVOLVE=0` | On by default: disable mono audio DSP convolutions (falls back to short pass-through / silence) to isolate DSP CPU load |
+| `VICTORY_DSP_CONVOLVE=0` | On by default: disable mono audio DSP convolutions (falls back to short pass-through / silence) to isolate DSP CPU load. Either way, an impulse response the game says is longer than `0x80000` floats (about 5 s; its longest is 2.5 s) is not read, and its stream is silent; with convolutions on, the log's `audio DSP response in a layout not known` line gives its `floats` |
 | `VICTORY_DSP_ASYNC=0` | On by default: convolutions complete on a DSP thread of ours, beside the title's mixing thread, as on the console's coprocessor. 0 runs them on the title's thread when submitted. See docs/AUDIO-STUTTER.md |
 | `VICTORY_APU_THREADS=<n>` | Threads decoding Opus (`xapu`), default a quarter of the cores, 2-4; a stream's commands in order, streams at once. 0 decodes on the title's thread when queued. See docs/AUDIO-STUTTER.md |
 | `VICTORY_DSP_DUMP=1` | Saves each distinct impulse response the game hands the audio DSP (phone and radio voices, reverbs) to `local/dsp/`, for `tools/dsp-ir.py` to work out their layout |
@@ -651,12 +732,16 @@ VICTORY_FRAME_INTERVAL_MS=10
 | `VICTORY_QUAD_MASK=0` | On by default: compiles lazy non-blocking quad-masked pixel shader variants (`USER_QUAD_MASK`) for partial `SetQuadSampleMask` draws (LOD cross-fade / foliage fade stippling) instead of drawing masked quads whole |
 | `VICTORY_HIDE_TEX_PAGES=0` | On by default: keeps interior 64 KiB pages of live placed textures and `CopyPageMappingsBatchX` `r.kind == 1` tiled mappings hidden from the GPU VM at `lazy::bind` (with automatic `want()` reclaim for buffers), reducing kernel VM update stalls on `cs_submit` |
 | `VICTORY_SKIP_IMAGE_HEAP_CLEAR=0` | On by default (`run.sh`): passes `memory_allocator_skip_image_heap_clear` in `VKD3D_CONFIG` to skip redundant GPU `FillBuffer` zero-clears on `DENY_BUFFERS` texture pool heaps |
+| `VICTORY_HEAP_ROBUSTNESS=<1\|strict\|0>` | Default `1` (`run.sh` keeps vkd3d-proton's global descriptor-heap bounds clamp on for third-party DXIL shaders like RDNA 4 FP8 FSR 4 and Frame Generation, while Victory tags its own preclamped lifted pipelines via `GUID_VKD3D_PRECLAMPED_DESCRIPTOR_HEAP` to elide redundant per-descriptor `s_min_u32` clamps); set `=strict` to clamp lifted pipelines too, or `=0` to disable globally (`VKD3D_CONFIG=no_default_heap_robustness`) |
+| `VICTORY_SMEM_MITIGATION=1` | Off by default (`run.sh` passes `nosmemmitigation` in `RADV_DEBUG`): re-enables RADV's sparse-residency-buffer null-PRT SMEM descriptor bit-clear (`s_bitset0_b32 14` + 4-SGPR descriptor copies on `s_buffer_load`; Victory only creates reserved tiled textures, never sparse residency buffers) |
 | `VICTORY_DISABLE_DCC_STORES=0` | On by default (`run.sh`): sets Mesa's `radv_disable_dcc_stores=true` (GFX10–GFX11.5 / RDNA 2–3 only) so `STORAGE` images stay hardware L2-coherent on `tcc_rb_non_coherent` GPUs instead of forcing per-barrier L2 invalidations, while keeping DCC/HTILE active on non-`STORAGE` render and depth targets |
 | `VICTORY_TEXTURE_PREWARM_MB=<MB>` | Pre-warmed 64 MiB texture-pool VRAM blocks allocated during startup (defaults to `8192` MiB / 128 blocks on ≥16 GiB budgets, `0` disables) to avoid mid-gameplay `bo_create` / `vm_update_wait` stalls |
 | `VICTORY_IMAGE_FENCE=<0\|1>` | Auto by default: always fences newly allocated committed buffers before shared descriptor publication, and fences committed textures unless RADV confirms inline `RADEON_FLAG_UM_IMAGE_WAIT` (large image chunks and dedicated VRAM images) via `VK_MEMORY_ALIAS_IMAGE_WAIT_BIT_RADV`; set `=1` to force full graphics-fence waits on all committed textures too, or `=0` to disable |
 | `VICTORY_PLACE_COMPUTE_COPY=0` | On by default: routes eligible placed-buffer copies through the compute copy shader instead of `CopyBufferRegion` to avoid transfer-queue / PFP synchronization overhead |
 | `VICTORY_BAKE_SOURCES_ONLY=0` | On by default: restricts placed-copy source tracking to active bake sources rather than scanning every placed resource |
 | `VICTORY_THIN_PRIORITY=<n>` | Optional Win32 thread priority override for `list::thin` background translation workers |
+| `VICTORY_DSTORAGE_WORKERS=<n>` | Optional DirectStorage worker count override (`1..=64`; default `(logical / 4).clamp(2, 4)`, 4 on 16-thread CPUs) |
+| `VICTORY_DSTORAGE_PRIORITY=<n>` | Optional Win32 thread priority for DirectStorage workers (default `-2` / `THREAD_PRIORITY_LOWEST`, Wine `nice +6`) |
 | `VICTORY_LDS_BOUNDS=0` | On by default: bounds shader LDS accesses to the title's declared shared memory size (out-of-bounds reads return 0, writes and atomics are dropped), matching console hardware. Changes the shader cache key when disabled |
 | `VICTORY_HDR_CLAMP=0` | On by default: clamps 32-bit float pixel colour exports to `[-65024, 65024]` (largest finite `R11G11B10_FLOAT`) in addition to zeroing NaNs, preventing finite HDR spikes from overflowing FP16/R11G11B10 targets to `+Inf`. Changes the shader cache key when disabled |
 | `VICTORY_COMING_WAITS=0` | On by default: defers texture staging/uploads when DirectStorage is actively writing into overlapping 64 KiB pages, re-queuing the texture once the write finishes |
@@ -667,6 +752,12 @@ VICTORY_FRAME_INTERVAL_MS=10
 | `VICTORY_CLUSTER_GUEST_LOADS=1` | Off by default, experimental: group up to eight consecutive guest loads proven on a common page |
 | `VICTORY_BAKE_SOURCES_ONLY=0` | On by default: prepare only named source textures for decoration bakes when the layout is recognized (`=0` forces the full broad texture pass before every bake) |
 | `VICTORY_PLACE_COMPUTE_COPY=0` | On by default: run aligned non-overlapping placed buffer copies (up to 4 MiB) on a compute copy shader instead of `CopyBufferRegion` to avoid `TRANSFER_WRITE` CB/DB EOP flushes and intermediate copy buffers (`=0` uses `CopyBufferRegion`) |
+| `RADV_UM_AHEAD_WAIT=0` | On by default (RADV winsys): waits in userspace before taking winsys/UM locks or kernel `vm->root.bo->resv` when a queue approaches `amdgpu.sched_jobs` ahead of the GPU, with a zero-syscall user-fence (`fence_map`) fast path |
+| `RADV_UM_AHEAD_LIMIT=<n>` | Overrides the userspace pre-lock ahead-wait threshold (default `amdgpu.sched_jobs - 2`, clamped to `sched_jobs`) |
+| `RADV_UM_AHEAD_STATS=1` | Prints 5 s RADV `ahead_wait` telemetry (`submits`, `prewaits`, `in_lock`, `uf_skips`, `slept_over_20us`, `wait_ms`, `capped`, `held`). Off by default (zero hot-path overhead) |
+| `RADV_QUEUE_BO_LOG=<file>` | Appends queue-owned preamble/scratch/ring BO lifecycle and last-fence busy/completion records to `<file>` for GPUVM fault forensics. Off by default |
+| `RADV_SHADER_VA_LOG=<file>` | Appends compiled RADV shader binary VA ranges (`[va_start, va_end)`) and stage/hash metadata to `<file>` for GPUVM instruction-page fault forensics. Off by default |
+| `VICTORY_RADV_BRIDGES=<mask>` | On by default (`15` on patched RADV; `0` disables): bitmask of direct DXIL → `dxil-spirv` → RADV hardware shader bridges (`1` = `RADV.alu` `fma_f32_to_f16_amd`, `2` = `RADV.tex_gather` for `image_gather4`/`_l`/`_l_o`/`_b`, `4` = `RADV.cube_raw` pre-projected cube coords + native `image_sample_d`, `8` = `RADV.alu` `pack_2xf16`/`f32_to_f16_lo` feeding RADV's native hardware `d16` pass). Included in the shader cache key |
 
 To compare raw SRV load reuse across branches, use `VICTORY_SHADER_OPT=319` for the default passes (which include
 write-free buffer / host-table `FIXED` reuse) and `VICTORY_SHADER_OPT=447` to add the experimental `DOM_LOADS` pass.
@@ -676,6 +767,7 @@ image and GPU frame time.
 ## Patches
 
 `patches/` holds what changes in Mesa, vkd3d-proton and Wine (`<name>.<submodule>.patch`: in a submodule of it).
+`patches/linux-pv/` also carries optional GFX12 (RDNA 4) `amdgpu` kernel recovery and devcoredump patches (not applied automatically by `./setup.sh`; see `patches/linux-pv/README.md`).
 Edit under `deps/<name>`, rebuild with `./setup.sh <name>`, save with `tools/patch.sh <name>`. RADV's pipeline cache
 key is pinned (`RADV_BUILD_ID` in `setup.sh`), so a Mesa rebuild keeps the pipelines unless the Mesa version or the
 patch's compiler part changed: `./setup.sh mesa` then stops and asks for a new id, and the pipelines are prepared
@@ -696,7 +788,7 @@ through [avatarmanz](https://github.com/avatarmanz/VIctory-7900XTX),
 cxy0072019-sketch and [gassy](https://codeberg.org/erry/coasting/src/branch/sex) for being a larper
 
 VIctory xmem was created by [lobomfz](https://github.com/lobomfz) ([VIctory-xmem](https://github.com/lobomfz/VIctory-xmem))
-and is developed and maintained by [Tim van Oudheusden](https://github.com/Tim-van-Oudheusden) and [goldfishdev](https://github.com/goldfishdev), with its contributors. Changes taken from pull
+and is developed and maintained by [Tim van Oudheusden](https://github.com/Tim-van-Oudheusden) and [goldfishdev](https://github.com/goldfishdev), with major contributions across the whole stack from [Tommie Hansen](https://github.com/tommiehansen), ongoing GPU, shader, vkd3d, input, and tuning work from [delacor](https://github.com/delacor), and the rest of its contributors. Changes taken from pull
 requests keep their authors in the commit log.
 
 [RDNA-proton-line](https://github.com/kroeeee-eeee/RDNA-proton-line) by kroeeee-eeee and
@@ -709,6 +801,9 @@ taken from there. Those carry work from [Vertex](https://github.com/proneonn/Ver
 [victory-linux-perf](https://github.com/zocram4cc/victory-linux-perf) by zocram4cc and AscilCH.
 
 Parts of the benchmark route follow [ViceHook](https://github.com/0x000NULL/vicehook) (MIT).
+The optional weather schedule fix (`VICTORY_WEATHER=fix`), Pool 2 / transient page expansion, even render-size clamp, FSR 4 pre-exposure scaling, FrameGen HDR resize handling, indirect batch limit cleanup, early pipeline warming / `.pso` preloading / RSS compile gating, and RDNA 4 `radv_gfx12_hiz_wa=partial` default incorporate fixes and designs ported from [PengVIn](https://github.com/lobomfz/PengVIn) (GPL-3.0-or-later, including leads from [sov87/larp-weather-fix](https://github.com/sov87/larp-weather-fix)).
+The optional varied weather cycle (`VICTORY_WEATHER=varied`) is adapted from [Darner](https://github.com/tyr0nsur/Darner) (GPL-3.0, building on CNF-Larp and [ZiZc3's VI-Patch](https://github.com/ZiZc3/VI-Patch)).
+Intel XeSS Super Resolution support (`VICTORY_XESS`, `VICTORY_XESS_HOST`) uses reference work from [VIctory-INTEL](https://github.com/djesseazy/VIctory-INTEL) for XeSS dispatch and flag mapping and [larpcity/larp](https://github.com/larpcity/larp) for FidelityFX query handling.
 [THIRD-PARTY.md](THIRD-PARTY.md) has its notice and the other attributions.
 
 ## Licence
@@ -719,3 +814,8 @@ Third-party code built in from source: [libdeflate](https://github.com/ebiggers/
 Biggers, 2024 Google LLC) through the crates `libdeflate-sys` and `libdeflater` (Apache-2.0), pinned to 1.26.1 in
 `Cargo.lock`, used by `VICTORY_DSTORAGE_LIBDEFLATE`. Cargo compiles its C files with `clang-cl` against the Windows
 SDK of `setup.sh sdk`, which the build uses already, so there is no extra step.
+
+
+### Low-memory Linux hosts
+
+`SWAP_MAX_MB` sets the systemd scope's swap limit in MiB (default 2048; 0 disables swap). It does not create swap or increase GPU memory. Increase it only if the host has sufficient configured swap. During play startup, a warning names each AMD DRM card with less than 10 GiB of GTT; check the selected GPU before changing kernel settings. The warning does not automatically change kernel parameters or cap memory.

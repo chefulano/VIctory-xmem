@@ -125,7 +125,7 @@ class GamescopePage(Gtk.Box):
         feat_group = Adw.PreferencesGroup(title="Features")
         self._hdr_row = make_switch_row(
             "HDR Output",
-            "--hdr-enabled. Needs an HDR display; also turn on HDR in Game Settings (VICTORY_HDR=1).",
+            "--hdr-enabled. Enables an HDR10 surface inside Gamescope (pair with HDR10 Output = On in Game Settings).",
         )
         self._vrr_row = make_switch_row("Variable Refresh Rate", "--adaptive-sync. For FreeSync displays.")
         self._tearing_row = make_switch_row(

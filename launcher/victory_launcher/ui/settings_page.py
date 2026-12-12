@@ -10,9 +10,12 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 gi.require_version("Pango", "1.0")
 
-from gi.repository import Adw, Gio, GObject, Gtk, Pango
+from gi.repository import Adw, Gio, GLib, GObject, Gtk, Pango
 
-from victory_launcher.core.recommendations import needs_ui_plane_for_scaling
+from victory_launcher.core.recommendations import (
+    needs_ui_plane_for_scaling,
+    render_scale_exceeds_4k_budget,
+)
 from victory_launcher.core.run_conf import RunConfDocument
 from victory_launcher.core.settings_catalog import (
     GROUP_DESCRIPTIONS,
@@ -164,6 +167,40 @@ class SettingsPage(Gtk.Box):
         self._ui_plane_banner.connect("button-clicked", self._on_enable_ui_plane)
         self.append(self._ui_plane_banner)
 
+        self._render_scale_banner = Adw.Banner(
+            title=(
+                "Built-in Render Scale above 0.67 at 4K (3840×2160) automatically expands Pool 2 "
+                "and transient page budgets (recommended: 16 GiB+ VRAM)."
+            ),
+            button_label="Reset Render Scale",
+            revealed=False,
+        )
+        self._render_scale_banner.connect("button-clicked", self._on_reset_render_scale)
+        self.append(self._render_scale_banner)
+
+        self._hdr_banner = Adw.Banner(
+            title=(
+                "HDR10 Output needs an HDR-capable surface: enable Native Wayland (VICTORY_WAYLAND=1) "
+                "on an HDR desktop, or enable Gamescope --hdr-enabled."
+            ),
+            button_label="Enable Native Wayland",
+            revealed=False,
+        )
+        self._hdr_banner.connect("button-clicked", self._on_enable_wayland_for_hdr)
+        self.append(self._hdr_banner)
+        self._gamescope_hdr = False
+
+        self._hwrt_banner = Adw.Banner(
+            title=(
+                "Hardware RT needs HWRT shader translation and pipeline warming after saving; "
+                "enable Drop Overwritten Structures to keep VRAM bounded."
+            ),
+            button_label="Enable VRAM Reuse",
+            revealed=False,
+        )
+        self._hwrt_banner.connect("button-clicked", self._on_enable_hwrt_reuse)
+        self.append(self._hwrt_banner)
+
         # --- Proportional Scrollable Preferences Content ---
         self._scroll_container = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, vexpand=True, hexpand=True)
         self._prefs_page: ResponsivePage | None = None
@@ -231,17 +268,13 @@ class SettingsPage(Gtk.Box):
             return None
         return self._doc.explicit.get(key)
 
-    def _record_edit(self, key: str, value: str | None) -> None:
+    def _record_edit(self, key: str, value: str | None) -> bool:
         if self._doc is None:
-            return
-        disk_val = self._doc.explicit.get(key)
-        normalized = None if (value is None or value == "") else value
-        if normalized == disk_val:
-            self._pending.pop(key, None)
-        else:
-            self._pending[key] = normalized
+            return False
+        needs_rebuild = self._doc.record_setting_edit(self._pending, key, value)
         self._refresh_banners()
         self._refresh_unsaved_bar()
+        return needs_rebuild
 
     def _on_apply_framegen_trio(self, _banner: Adw.Banner) -> None:
         self._record_edit("VICTORY_FIDELITYFX_FRAMEGEN", "1")
@@ -257,11 +290,37 @@ class SettingsPage(Gtk.Box):
         self._refresh_banners()
         self._refresh_unsaved_bar()
 
+    def _on_reset_render_scale(self, _banner: Adw.Banner) -> None:
+        self._record_edit("VICTORY_RENDER_SCALE", None)
+        self._rebuild_ui()
+        self._refresh_banners()
+        self._refresh_unsaved_bar()
+
+    def _on_enable_wayland_for_hdr(self, _banner: Adw.Banner) -> None:
+        self._record_edit("VICTORY_WAYLAND", "1")
+        self._rebuild_ui()
+        self._refresh_banners()
+        self._refresh_unsaved_bar()
+
+    def set_gamescope_hdr(self, enabled: bool) -> None:
+        """Record whether Gamescope is active with `--hdr-enabled`, so HDR banners stay accurate."""
+        self._gamescope_hdr = bool(enabled)
+        self._refresh_banners()
+
+    def _on_enable_hwrt_reuse(self, _banner: Adw.Banner) -> None:
+        self._record_edit("VICTORY_HW_RT_REUSE", "1")
+        self._rebuild_ui()
+        self._refresh_banners()
+        self._refresh_unsaved_bar()
+
     def _refresh_banners(self) -> None:
         if self._doc is None:
             self._attention_banner.set_revealed(False)
             self._fg_banner.set_revealed(False)
             self._ui_plane_banner.set_revealed(False)
+            self._render_scale_banner.set_revealed(False)
+            self._hdr_banner.set_revealed(False)
+            self._hwrt_banner.set_revealed(False)
             return
 
         if self._doc.attention:
@@ -278,6 +337,13 @@ class SettingsPage(Gtk.Box):
         output_val, _ = self._doc.effective_value("VICTORY_OUTPUT", pending=self._pending)
         console_val, _ = self._doc.effective_value("CONSOLE", pending=self._pending)
         fsr_val, _ = self._doc.effective_value("VICTORY_FSR", pending=self._pending)
+        xess_val, _ = self._doc.effective_value("VICTORY_XESS", pending=self._pending)
+        render_scale_val, _ = self._doc.effective_value("VICTORY_RENDER_SCALE", pending=self._pending)
+        hdr_val, _ = self._doc.effective_value("VICTORY_HDR", pending=self._pending)
+        wayland_val, _ = self._doc.effective_value("VICTORY_WAYLAND", pending=self._pending)
+        hwrt_val, _ = self._doc.effective_value("VICTORY_HW_RT", pending=self._pending)
+        hwrt_reuse_val, _ = self._doc.effective_value("VICTORY_HW_RT_REUSE", pending=self._pending)
+
         need_fg_hint = fg_val == "1" and (fg_dir != "1" or ui_plane != "3840x2160")
         self._fg_banner.set_revealed(need_fg_hint)
         need_ui_hint = not need_fg_hint and needs_ui_plane_for_scaling(
@@ -287,6 +353,53 @@ class SettingsPage(Gtk.Box):
             ui_plane=ui_plane,
         )
         self._ui_plane_banner.set_revealed(need_ui_hint)
+        need_scale_hint = render_scale_exceeds_4k_budget(
+            output=output_val,
+            console=console_val,
+            render_scale=render_scale_val,
+        )
+        if need_scale_hint:
+            fsr_on = (fsr_val or "").strip().lower() not in ("", "0", "off", "false", "none")
+            xess_on = (xess_val or "").strip().lower() not in ("", "0", "off", "false", "none")
+            if xess_on or fsr_on:
+                active_name = "Intel XeSS" if xess_on else "FSR 4"
+                self._render_scale_banner.set_title(
+                    f"Built-in Render Scale has no effect while {active_name} is active; if its DLLs are "
+                    "missing, scales above 0.67 at 4K auto-expand Pool 2 (16 GiB+ VRAM recommended)."
+                )
+            else:
+                self._render_scale_banner.set_title(
+                    "Built-in Render Scale above 0.67 at 4K (3840×2160) automatically expands Pool 2 "
+                    "and transient page budgets — 16 GiB+ VRAM is recommended for native 4K."
+                )
+        self._render_scale_banner.set_revealed(need_scale_hint)
+        wayland_on = (wayland_val or "").strip().lower() in ("1", "true", "yes", "on")
+        self._hdr_banner.set_revealed(hdr_val == "1" and not wayland_on and not self._gamescope_hdr)
+
+        if hwrt_val == "1":
+            if hwrt_reuse_val == "0":
+                self._hwrt_banner.set_title(
+                    "Disabling Drop Overwritten Structures (VICTORY_HW_RT_REUSE=0) with Hardware RT "
+                    "lets structure VRAM grow unbounded; keep it enabled unless diagnosing."
+                )
+                self._hwrt_banner.set_button_label("Re-enable VRAM Reuse")
+                self._hwrt_banner.set_revealed(True)
+            elif "VICTORY_HW_RT" in self._pending:
+                self._hwrt_banner.set_title(
+                    "After saving, run Translate Shaders and Warm Pipelines on Play & Status (Run Needed Steps) for HWRT."
+                )
+                self._hwrt_banner.set_button_label("")
+                self._hwrt_banner.set_revealed(True)
+            else:
+                self._hwrt_banner.set_revealed(False)
+        elif self._pending.get("VICTORY_HW_RT") == "0":
+            self._hwrt_banner.set_title(
+                "Switching to Software RT fallback (VICTORY_HW_RT=0) uses the software-RT shader & pipeline cache."
+            )
+            self._hwrt_banner.set_button_label("")
+            self._hwrt_banner.set_revealed(True)
+        else:
+            self._hwrt_banner.set_revealed(False)
 
     def _refresh_unsaved_bar(self) -> None:
         count = len(self._pending)
@@ -301,8 +414,12 @@ class SettingsPage(Gtk.Box):
 
     def _rebuild_ui(self) -> None:
         self._rebuilding = True
+        prev_scroll = 0.0
         try:
             if self._prefs_page is not None:
+                vadj = self._prefs_page.get_vadjustment()
+                if vadj is not None:
+                    prev_scroll = vadj.get_value()
                 self._scroll_container.remove(self._prefs_page)
             self._row_index.clear()
 
@@ -355,16 +472,41 @@ class SettingsPage(Gtk.Box):
         finally:
             self._rebuilding = False
         self._apply_search_filter()
+        if prev_scroll > 0.0 and self._prefs_page is not None:
+            target_page = self._prefs_page
+
+            def _restore_scroll() -> bool:
+                if self._prefs_page is target_page:
+                    vadj = target_page.get_vadjustment()
+                    if vadj is not None:
+                        vadj.set_value(prev_scroll)
+                return False
+
+            GLib.idle_add(_restore_scroll)
 
     def _build_setting_row(self, item: DisplaySetting) -> Gtk.Widget:
         assert self._doc is not None
         explicit_val = self._current_explicit(item.key)
         effective_val, source = self._doc.effective_value(item.key, pending=self._pending)
+        if item.key == "VICTORY_PRESET":
+            displayed_val = self._doc.display_preset_name(self._pending)
+        elif explicit_val is not None:
+            displayed_val = explicit_val
+        elif source.startswith("preset:"):
+            displayed_val = effective_val
+        else:
+            displayed_val = None
 
         subtitle_parts = [item.summary]
-        if source.startswith("preset:") and explicit_val is None:
+        if item.key == "VICTORY_PRESET":
+            diverged = self._doc.preset_diverged_from(self._pending)
+            if diverged is not None:
+                subtitle_parts.append(
+                    f"Customized from '{diverged}' preset — choose a named preset to reset, or edit any preset setting to save as Custom."
+                )
+        elif source.startswith("preset:") and explicit_val is None:
             preset_name = source.split(":", 1)[1]
-            subtitle_parts.append(f"Inherited from '{preset_name}' preset: {item.short_label_for(effective_val)}")
+            subtitle_parts.append(f"Set by '{preset_name}' preset.")
         if item.rewarms_pipelines:
             subtitle_parts.append("Note: changing this alters the shader/pipeline cache key.")
         subtitle_text = " ".join(subtitle_parts)
@@ -374,16 +516,22 @@ class SettingsPage(Gtk.Box):
             tooltip += f"  (default: {item.default_value})"
         if item.impacts:
             tooltip += f"\nImpact: {', '.join(item.impacts)}"
+        if item.warning:
+            tooltip += f"\nWarning: {item.warning}"
 
         if item.kind == "text" or not item.choices:
             entry_row = make_entry_row(item.title)
             entry_row.set_tooltip_text(f"{subtitle_text}\n\n{tooltip}")
-            entry_row.set_text(explicit_val or "")
+            entry_row.set_text(displayed_val or "")
             entry_row.set_show_apply_button(True)
-            entry_row.connect(
-                "apply",
-                lambda er, key=item.key: (not self._rebuilding) and self._record_edit(key, er.get_text().strip()),
-            )
+
+            def _on_apply(er: Adw.EntryRow, key: str = item.key) -> None:
+                if self._rebuilding:
+                    return
+                if self._record_edit(key, er.get_text().strip()):
+                    self._rebuild_ui()
+
+            entry_row.connect("apply", _on_apply)
             key_lbl = Gtk.Label(label=item.key, valign=Gtk.Align.CENTER)
             key_lbl.add_css_class("setting-key-tag")
             entry_row.add_suffix(key_lbl)
@@ -398,19 +546,19 @@ class SettingsPage(Gtk.Box):
             store.append(_ChoiceOption(choice, item.short_label_for(choice), item.label_for(choice)))
 
         # Preserve any custom value already present in the user's run.conf (e.g. 10 or 33)
-        if explicit_val is not None and explicit_val not in item.choices:
-            raw_values.append(explicit_val)
-            full_custom = item.label_for(explicit_val)
-            short_custom = item.short_label_for(explicit_val)
-            if full_custom == explicit_val:
-                full_custom = f"Custom ({explicit_val})"
-                short_custom = f"Custom ({explicit_val})"
-            store.append(_ChoiceOption(explicit_val, short_custom, full_custom))
+        if displayed_val is not None and displayed_val not in item.choices:
+            raw_values.append(displayed_val)
+            full_custom = item.label_for(displayed_val)
+            short_custom = item.short_label_for(displayed_val)
+            if full_custom == displayed_val:
+                full_custom = f"Custom ({displayed_val})"
+                short_custom = f"Custom ({displayed_val})"
+            store.append(_ChoiceOption(displayed_val, short_custom, full_custom))
 
         selected_idx = 0
-        if explicit_val is not None:
+        if displayed_val is not None:
             try:
-                selected_idx = raw_values.index(explicit_val)
+                selected_idx = raw_values.index(displayed_val)
             except ValueError:
                 selected_idx = 0
 
@@ -420,6 +568,13 @@ class SettingsPage(Gtk.Box):
         combo.set_list_factory(self._popover_factory)
         combo.set_selected(selected_idx)
         combo.set_tooltip_text(tooltip)
+
+        if item.warning:
+            warn_chip = Gtk.Label(label="Broken", valign=Gtk.Align.CENTER)
+            warn_chip.add_css_class("impact-chip")
+            warn_chip.add_css_class("impact-chip-error")
+            warn_chip.set_tooltip_text(item.warning)
+            combo.add_suffix(warn_chip)
 
         if item.rewarms_pipelines:
             chip = Gtk.Label(label="Re-warms", valign=Gtk.Align.CENTER)
@@ -437,8 +592,7 @@ class SettingsPage(Gtk.Box):
                 return
             idx = row.get_selected()
             if 0 <= idx < len(vals):
-                self._record_edit(key, vals[idx])
-                if key == "VICTORY_PRESET":
+                if self._record_edit(key, vals[idx]):
                     self._rebuild_ui()
 
         combo.connect("notify::selected", _on_selected)

@@ -29,6 +29,7 @@ static WARMING: RwLock<()> = RwLock::new(());
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static WANT: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 64];
 static ONWARD: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 64];
+static ONWARD_WRITABLE: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 64];
 /// Bumped before `ONWARD` invalidations in [`span_added`] and [`released`] so
 /// a concurrent [`want_onward`] that read a stale [`super::reach`] never
 /// permanently poisons `ONWARD`.
@@ -481,17 +482,25 @@ fn onward() -> usize {
 }
 
 pub(crate) fn want_onward(at: usize, who: Who) {
-    want_onward_with(at, who, super::reach);
+    want_onward_with(at, who, false, super::reach);
 }
 
-fn want_onward_with(at: usize, who: Who, reach_of: impl FnOnce(u64) -> u64) {
+/// Like [`want_onward`], for a writable root UAV view: reclaims any hidden
+/// texture pages (`LIVE_TEX`/`TILED_TEX`) across the full onward reach so a
+/// shader write never lands on read-only `um->zero_bo` (`PERMISSION_FAULTS: 0x4`).
+pub(crate) fn want_onward_writable(at: usize, who: Who) {
+    want_onward_with(at, who, true, super::reach);
+}
+
+fn want_onward_with(at: usize, who: Who, writable: bool, reach_of: impl FnOnce(u64) -> u64) {
     if at >= SPACE.1 {
         return;
     }
     asked(at, CELL - at % CELL);
     super::demand::want_bounded(at);
+    let cache = if writable { &ONWARD_WRITABLE } else { &ONWARD };
     let (word, bit) = ((at >> 16) / 64, 1u64 << ((at >> 16) % 64));
-    if ONWARD[word].load(Ordering::Acquire) & bit != 0 {
+    if cache[word].load(Ordering::Acquire) & bit != 0 {
         return;
     }
     let epoch = SPAN_EPOCH.load(Ordering::SeqCst);
@@ -503,7 +512,9 @@ fn want_onward_with(at: usize, who: Who, reach_of: impl FnOnce(u64) -> u64) {
     let limit = page_end.saturating_add(onward());
     let end = reached.min(limit);
     let total_len = end.saturating_sub(at).max(CELL - at % CELL);
-    if hide_tex_pages() && is_hidden_tex(at >> 16) {
+    if writable {
+        want_as(at, total_len, who, false);
+    } else if hide_tex_pages() && is_hidden_tex(at >> 16) {
         // Root view literally begins inside a placed- or tiled-texture span:
         // reclaim its first cell explicitly, then skip hidden textures past it.
         let head = (CELL - at % CELL).min(total_len);
@@ -517,9 +528,9 @@ fn want_onward_with(at: usize, who: Who, reach_of: impl FnOnce(u64) -> u64) {
     // Never memoize when `reach` returned 0 (mirrors empty or span not yet
     // registered) or if spans changed concurrently.
     if reached > at && SPAN_EPOCH.load(Ordering::SeqCst) == epoch {
-        ONWARD[word].fetch_or(bit, Ordering::SeqCst);
+        cache[word].fetch_or(bit, Ordering::SeqCst);
         if SPAN_EPOCH.load(Ordering::SeqCst) != epoch {
-            ONWARD[word].fetch_and(!bit, Ordering::SeqCst);
+            cache[word].fetch_and(!bit, Ordering::SeqCst);
         }
     }
 }
@@ -535,6 +546,9 @@ fn clear_onward_range(start: usize, end: usize) {
     for word in first..=last.min(ONWARD.len() - 1) {
         if ONWARD[word].load(Ordering::Relaxed) != 0 {
             ONWARD[word].store(0, Ordering::SeqCst);
+        }
+        if ONWARD_WRITABLE[word].load(Ordering::Relaxed) != 0 {
+            ONWARD_WRITABLE[word].store(0, Ordering::SeqCst);
         }
     }
 }
@@ -827,6 +841,7 @@ pub(super) fn released(at: usize, len: usize) {
         TABLE[page].fetch_and(BUSY, Ordering::AcqRel);
         WANT[page / 64].fetch_and(!(1 << (page % 64)), Ordering::AcqRel);
         ONWARD[page / 64].fetch_and(!(1 << (page % 64)), Ordering::AcqRel);
+        ONWARD_WRITABLE[page / 64].fetch_and(!(1 << (page % 64)), Ordering::AcqRel);
         LIVE_TEX[page / 64].fetch_and(!(1 << (page % 64)), Ordering::AcqRel);
         TILED_TEX[page / 64].fetch_and(!(1 << (page % 64)), Ordering::AcqRel);
     }
@@ -854,12 +869,53 @@ pub fn eager(at: usize, len: usize, set: bool) {
     }
 }
 
+/// Stack-backed page-lock buffer for runs up to 64 pages (4 MiB), avoiding a
+/// heap allocation per 1-page tiled bind/unbind while preserving exact behavior
+/// for larger runs.
+enum LockedPages {
+    Inline([u64; 64], usize),
+    Heap(Vec<u64>),
+}
+
+impl LockedPages {
+    fn from_iter(n: usize, mut f: impl FnMut(usize) -> u64) -> Self {
+        if n <= 64 {
+            let mut buf = [0u64; 64];
+            for (k, slot) in buf[..n].iter_mut().enumerate() {
+                *slot = f(k);
+            }
+            Self::Inline(buf, n)
+        } else {
+            Self::Heap((0..n).map(f).collect())
+        }
+    }
+
+    fn lock_range(first: usize, pages: usize) -> Self {
+        Self::from_iter(pages, |k| lock(first + k))
+    }
+
+    fn as_slice(&self) -> &[u64] {
+        match self {
+            Self::Inline(buf, n) => &buf[..*n],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
+impl std::ops::Deref for LockedPages {
+    type Target = [u64];
+
+    fn deref(&self) -> &[u64] {
+        self.as_slice()
+    }
+}
+
 pub fn bind(id: u32, offset: u64, len: usize, at: usize) -> Option<bool> {
     if !aligned(at, len) || offset as usize & (K64 - 1) != 0 || id as usize >= POOLS {
         return None;
     }
     let first = at >> 16;
-    let was: Vec<u64> = (first..first + (len >> 16)).map(lock).collect();
+    let was = LockedPages::lock_range(first, len >> 16);
     if was.iter().any(|e| e & EAGER != 0) {
         for (k, &e) in was.iter().enumerate() {
             unlock(first + k, e);
@@ -1039,7 +1095,7 @@ pub fn unbind(at: usize, len: usize) -> Option<bool> {
         return None;
     }
     let first = at >> 16;
-    let was: Vec<u64> = (first..first + (len >> 16)).map(lock).collect();
+    let was = LockedPages::lock_range(first, len >> 16);
     if !was.iter().any(|e| e & BOUND != 0) {
         for (k, &e) in was.iter().enumerate() {
             unlock(first + k, e);
@@ -1826,6 +1882,7 @@ mod tests {
             let mask = !(1u64 << (page % 64));
             WANT[page / 64].fetch_and(mask, Ordering::SeqCst);
             ONWARD[page / 64].fetch_and(mask, Ordering::SeqCst);
+            ONWARD_WRITABLE[page / 64].fetch_and(mask, Ordering::SeqCst);
             LIVE_TEX[page / 64].fetch_and(mask, Ordering::SeqCst);
             TILED_TEX[page / 64].fetch_and(mask, Ordering::SeqCst);
             TEX_PAGES[page].store(0, Ordering::SeqCst);
@@ -1847,11 +1904,11 @@ mod tests {
         let base = SPACE.1 - (384 << 20);
         let span = onward() + 2 * CELL;
         clear_test_bits(base, span);
-        want_onward_with(base, Who::Root, |_| 0);
+        want_onward_with(base, Who::Root, false, |_| 0);
         assert!(!onward_cached(base));
         assert!(wanted(base));
         // Once reach reports the span, the whole onward range is marked and memoized.
-        want_onward_with(base, Who::Root, |_| (base + span) as u64);
+        want_onward_with(base, Who::Root, false, |_| (base + span) as u64);
         assert!(onward_cached(base));
         assert!(wanted(base + onward()));
         clear_test_bits(base, span);
@@ -1864,7 +1921,7 @@ mod tests {
         clear_test_bits(base, span);
         // Unaligned call at base + 0 covers through (base + K64) + onward(),
         // including the boundary page that base + 0xF000 + onward() lands in.
-        want_onward_with(base, Who::Root, |_| (base + span) as u64);
+        want_onward_with(base, Who::Root, false, |_| (base + span) as u64);
         assert!(onward_cached(base));
         assert!(wanted(base + onward()));
         assert!(wanted(base + 0xF000 + onward() - 1));
@@ -1877,14 +1934,14 @@ mod tests {
         let span = onward() + 2 * CELL;
         clear_test_bits(base, span);
         // Simulate a span arriving between reading `reach` and memoizing `ONWARD`.
-        want_onward_with(base, Who::Root, |_| {
+        want_onward_with(base, Who::Root, false, |_| {
             let old_end = (base + CELL) as u64;
             span_added(base + CELL, CELL);
             old_end
         });
         assert!(!onward_cached(base));
         // Next call sees the expanded span and reveals it.
-        want_onward_with(base, Who::Root, |_| (base + 2 * CELL) as u64);
+        want_onward_with(base, Who::Root, false, |_| (base + 2 * CELL) as u64);
         assert!(onward_cached(base));
         assert!(wanted(base + CELL));
         clear_test_bits(base, span);
@@ -1896,13 +1953,13 @@ mod tests {
         let gap = base + CELL;
         let span = 3 * CELL;
         clear_test_bits(base, span);
-        want_onward_with(base, Who::Root, |_| (base + 2 * CELL) as u64);
+        want_onward_with(base, Who::Root, false, |_| (base + 2 * CELL) as u64);
         assert!(onward_cached(base));
         // Releasing a later span within `onward()` clears the earlier page's ONWARD bit.
         released(gap, CELL);
         assert!(!onward_cached(base));
         // Re-memoize, then verify `span_added` covering `[base - CELL, gap + CELL)` also clears it.
-        want_onward_with(base, Who::Root, |_| (base + CELL) as u64);
+        want_onward_with(base, Who::Root, false, |_| (base + CELL) as u64);
         assert!(onward_cached(base));
         span_added(base - CELL, 3 * CELL);
         assert!(!onward_cached(base));
@@ -1933,7 +1990,7 @@ mod tests {
         // Clear WANT and verify speculative want_onward stamps sticky WANT without clearing LIVE_TEX.
         clear_test_bits(base, span);
         tex_span(tex_start, tex_end, true);
-        want_onward_with(base, Who::Root, |_| (base + span) as u64);
+        want_onward_with(base, Who::Root, false, |_| (base + span) as u64);
         assert!(wanted(base));
         assert!(wanted(base + 3 * K64));
         assert!(wanted(base + 4 * K64));
@@ -1979,14 +2036,41 @@ mod tests {
         let pre = base - CELL;
         clear_test_bits(pre, CELL + span);
         tiled_pages(base, span, true);
-        want_onward_with(pre, Who::Root, |_| (base + span) as u64);
+        want_onward_with(pre, Who::Root, false, |_| (base + span) as u64);
         assert!(wanted(base));
         assert!(is_tiled_tex(base >> 16));
         assert!(!will_show(base, span));
+        // Writable root view starting at the same page bypasses read-only ONWARD
+        // cache and reclaims hidden texture pages across its onward reach (#957).
+        want_onward_with(pre, Who::Root, true, |_| (base + span) as u64);
+        assert!(!is_tiled_tex(base >> 16));
+        assert!(will_show(base, span));
         // Unmap (from == 0) clears TILED_TEX cleanly.
         tiled_pages(base, span, false);
         assert!(!is_tiled_tex(base >> 16));
         assert!(will_show(base, span));
         clear_test_bits(pre, CELL + span);
+    }
+}
+
+#[cfg(test)]
+mod locked_pages_tests {
+    use super::LockedPages;
+
+    #[test]
+    fn locked_pages_inline_and_heap_match_exact_elements() {
+        let small = LockedPages::from_iter(1, |k| (k as u64) + 7);
+        assert!(matches!(small, LockedPages::Inline(_, 1)));
+        assert_eq!(&*small, &[7]);
+
+        let edge = LockedPages::from_iter(64, |k| k as u64 * 3);
+        assert!(matches!(edge, LockedPages::Inline(_, 64)));
+        assert_eq!(edge.len(), 64);
+        assert_eq!(edge[63], 189);
+
+        let large = LockedPages::from_iter(65, |k| k as u64 * 5);
+        assert!(matches!(large, LockedPages::Heap(_)));
+        assert_eq!(large.len(), 65);
+        assert_eq!(large[64], 320);
     }
 }

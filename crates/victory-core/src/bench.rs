@@ -52,7 +52,10 @@ pub fn route_hour() -> i32 {
 
 fn parse_route_weather(raw: &str) -> Option<String> {
     let w = raw.trim().to_ascii_lowercase();
-    (!w.is_empty() && w.is_ascii()).then_some(w)
+    (!w.is_empty()
+        && w.bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'))
+    .then_some(w)
 }
 
 /// Route weather name (`VICTORY_BENCH_WEATHER`; default `"sunny"` when unset).
@@ -73,10 +76,13 @@ fn parse_route_settle_seconds(raw: &str) -> Option<u64> {
 /// Route settle delay in seconds (`VICTORY_BENCH_SETTLE_S`, `0..=120`;
 /// default [`ROUTE_SETTLE_SECONDS`] = `15` when unset).
 pub fn route_settle_seconds() -> u64 {
-    std::env::var("VICTORY_BENCH_SETTLE_S")
-        .ok()
-        .and_then(|v| parse_route_settle_seconds(&v))
-        .unwrap_or(ROUTE_SETTLE_SECONDS)
+    static SETTLE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SETTLE.get_or_init(|| {
+        std::env::var("VICTORY_BENCH_SETTLE_S")
+            .ok()
+            .and_then(|value| parse_route_settle_seconds(&value))
+            .unwrap_or(ROUTE_SETTLE_SECONDS)
+    })
 }
 
 fn parse_route_skip_seconds(raw: &str) -> Option<f64> {
@@ -116,24 +122,56 @@ fn parse_route_ground_wait(value: Option<&str>) -> u64 {
 /// long: slow boots reach the start screen well past a minute.
 const ENTER_SECONDS: std::ops::Range<f64> = 5.0..300.0;
 
+/// Draw calls per frame at or above which the title is past its trivial start
+/// screen (which draws ~a dozen calls per frame, while the world draws thousands).
+const START_SCREEN_DRAWS: u32 = 100;
+/// Consecutive high-draw frames that permanently latch the start screen as left,
+/// so opening the pause/start menu (which drops back below 100 draws/frame)
+/// never resumes auto-Enter / pad-A injection (#917).
+const WORLD_FRAMES: u32 = 8;
+
 /// The cumulative draw-call count the gpu side reports every presented frame.
 static DRAWN_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Draw calls since the previous report.
 static DRAWN_DELTA: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Consecutive presented frames with at least [`START_SCREEN_DRAWS`] draws.
+static WORLD_STREAK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Permanently set once real 3D rendering has run for [`WORLD_FRAMES`] frames.
+static LEFT_START_SCREEN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Called by the gpu side every presented frame with the cumulative count.
 pub fn note_drawn_total(total: u64) {
     let last = DRAWN_TOTAL.swap(total, std::sync::atomic::Ordering::Relaxed);
-    DRAWN_DELTA.store(
-        total.saturating_sub(last).min(u32::MAX as u64) as u32,
-        std::sync::atomic::Ordering::Relaxed,
-    );
+    let delta = total.saturating_sub(last).min(u32::MAX as u64) as u32;
+    DRAWN_DELTA.store(delta, std::sync::atomic::Ordering::Relaxed);
+    if !LEFT_START_SCREEN.load(std::sync::atomic::Ordering::Relaxed) {
+        if delta >= START_SCREEN_DRAWS {
+            if WORLD_STREAK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1 >= WORLD_FRAMES {
+                LEFT_START_SCREEN.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        } else {
+            WORLD_STREAK.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
 }
 
 /// Whether the title still shows its trivial start screen: that draws about
-/// a dozen calls per frame, while menus and the world draw hundreds.
+/// a dozen calls per frame, while menus and the world draw hundreds. Once real
+/// rendering has stayed above the threshold for [`WORLD_FRAMES`] consecutive
+/// frames, this stays `false` for the rest of the process even if a pause menu
+/// or transition drops draw counts back down.
 fn start_screen() -> bool {
-    DRAWN_DELTA.load(std::sync::atomic::Ordering::Relaxed) < 100
+    !LEFT_START_SCREEN.load(std::sync::atomic::Ordering::Relaxed)
+        && DRAWN_DELTA.load(std::sync::atomic::Ordering::Relaxed) < START_SCREEN_DRAWS
+}
+
+#[cfg(test)]
+fn reset_start_screen() {
+    DRAWN_TOTAL.store(0, std::sync::atomic::Ordering::Relaxed);
+    DRAWN_DELTA.store(0, std::sync::atomic::Ordering::Relaxed);
+    WORLD_STREAK.store(0, std::sync::atomic::Ordering::Relaxed);
+    LEFT_START_SCREEN.store(false, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Whether Enter is down at `seconds`: briefly, once a second.
@@ -510,14 +548,39 @@ mod tests {
     }
 
     #[test]
-    fn start_screen_stops_once_real_draws_begin() {
-        note_drawn_total(0);
-        note_drawn_total(12);
+    fn start_screen_stops_permanently_once_real_draws_begin() {
+        reset_start_screen();
+        let mut total = 0u64;
+        note_drawn_total(total);
+        total += 12;
+        note_drawn_total(total);
         assert!(start_screen());
-        note_drawn_total(512);
+
+        // A single transient high-draw frame pauses tapping without latching permanently.
+        total += 500;
+        note_drawn_total(total);
         assert!(!start_screen());
-        // Reset so other tests see a clean baseline.
-        note_drawn_total(512);
+        total += 10;
+        note_drawn_total(total);
+        assert!(start_screen());
+
+        // Sustained 3D rendering latches start_screen off permanently.
+        for _ in 0..WORLD_FRAMES {
+            total += 500;
+            note_drawn_total(total);
+            assert!(!start_screen());
+        }
+
+        // Opening the start/pause menu or hitting a 0-draw fade stays disarmed (#917).
+        for _ in 0..16 {
+            total += 12;
+            note_drawn_total(total);
+            assert!(!start_screen());
+        }
+        note_drawn_total(total);
+        assert!(!start_screen());
+
+        reset_start_screen();
         assert!(start_screen());
     }
 
@@ -647,6 +710,7 @@ mod tests {
         assert_eq!(parse_route_weather("Rain"), Some("rain".to_owned()));
         assert_eq!(parse_route_weather("   "), None);
         assert_eq!(parse_route_weather("☀"), None);
+        assert_eq!(parse_route_weather("rain\nsunny"), None);
 
         assert_eq!(parse_route_settle_seconds("0"), Some(0));
         assert_eq!(parse_route_settle_seconds("5"), Some(5));
